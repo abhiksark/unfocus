@@ -1,8 +1,10 @@
+// scripts/release-workflow.test.js
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const workflow = readFileSync(resolve(".github/workflows/release.yml"), "utf8");
+const jobs = Bun.YAML.parse(workflow).jobs;
 
 function position(text) {
   const index = workflow.indexOf(text);
@@ -100,9 +102,27 @@ describe("stable macOS protected signing", () => {
     expect(workflow.replace(signing, "")).not.toContain("secrets.APPLE_");
     expect(signing).toContain("if: ${{ always() }}");
     expect(signing).toContain("release:sign-macos --cleanup");
-    expect(signing).toContain(".tag_name == $tag and .draft == false");
     expect(signing).not.toContain('release-draft-policy.js inventory');
-    expect(signing.indexOf("Check immutable tag and published releases")).toBeLessThan(signing.indexOf("secrets.APPLE_"));
+  });
+  test("verifies the immutable tag and rejects published releases before exposing Apple credentials", () => {
+    const { steps } = jobs["sign-macos"];
+    const precheck = steps.findIndex((step) => step.name === "Check immutable tag and published releases before Apple credentials");
+    const sign = steps.findIndex((step) => step.name === "Sign notarize and verify stable macOS packages");
+    expect(precheck).toBeGreaterThanOrEqual(0);
+    expect(sign).toBeGreaterThanOrEqual(0);
+    expect(precheck).toBeLessThan(sign);
+    expect(steps.filter((step) => JSON.stringify(step).includes("secrets.APPLE_"))).toEqual([steps[sign]]);
+    expect(steps[sign].if).toBeUndefined();
+    expect(steps[sign].run).toContain("release:sign-macos unsigned-macos signed-macos");
+    const check = steps[precheck];
+    expect(check.if).toBeUndefined();
+    expect(check["continue-on-error"]).toBeUndefined();
+    expect(check.env.EVENT_SHA).toBe("${{ github.sha }}");
+    expect(check.run).toStartWith("set -euo pipefail\n");
+    expect(check.run).toContain('git fetch --no-tags origin "+refs/tags/$RELEASE_TAG:refs/remotes/origin/unfocus-release-tag"');
+    expect(check.run).toContain(`test "$(git rev-parse 'refs/remotes/origin/unfocus-release-tag^{commit}')" = "$EVENT_SHA"`);
+    expect(check.run).toContain(".tag_name == $tag and .draft == false");
+    expect(check.run).toMatch(/if \[ "\$COUNT" -ne 0 \]; then\s+[^\n]+\n\s+exit 1\s+fi/);
   });
   test("requires successful stable signing before checksums and preserves channel metadata", () => {
     expect(workflow).toContain("needs: [build, release-context, sign-macos]");
@@ -117,24 +137,26 @@ describe("stable macOS protected signing", () => {
   });
 });
 
-describe("release dependency graph after intentionally skipped macOS signing", () => {
-  const jobs = Bun.YAML.parse(workflow).jobs;
-  function eligible(name, results, { channel = "stable", version = "1.0.0", rehearsal = false, cancelled = false, event = "push", ref = "refs/tags/v0.7.0" } = {}) {
+describe("release dependency graph", () => {
+  function eligible(name, results, { channel = "stable", version = "1.0.0", rehearsal = false, cancelled = false, event = "push", ref = `refs/tags/v${version}` } = {}) {
     const expression = jobs[name].if;
-    // Without an explicit status function, Actions applies implicit success()
-    // and may propagate the skipped signing ancestor through successful jobs.
-    expect(expression).toContain("!cancelled()");
     const needs = Object.fromEntries(jobs[name].needs.map((id) => [id, {
       result: results[id] ?? "success", outputs: { channel, version },
     }]));
+    // Signing has implicit success(). Its descendants must handle a skipped signing job.
+    if (name === "sign-macos") {
+      if (cancelled || Object.values(needs).some((job) => job.result !== "success")) return false;
+    } else {
+      expect(expression).toContain("!cancelled()");
+    }
     const javascript = expression.slice(3, -2).replace(/needs\.([\w-]+)/g, 'needs["$1"]');
     return new Function("needs", "inputs", "github", "cancelled", "startsWith", `return (${javascript});`)(
       needs, { rehearsal }, { event_name: event, ref }, () => cancelled, (value, prefix) => value.startsWith(prefix),
     );
   }
   function graph(options, overrides = {}) {
-    const results = { "sign-macos": options.channel === "stable" && !(options.version ?? "1.0.0").startsWith("0.") && !options.rehearsal ? "success" : "skipped", ...overrides };
-    for (const job of ["assemble", "validate-linux-packages", "finalize-rehearsal", "publish"]) {
+    const results = { ...overrides };
+    for (const job of ["sign-macos", "assemble", "validate-linux-packages", "finalize-rehearsal", "publish"]) {
       const runs = eligible(job, results, options);
       results[job] = runs ? (overrides[job] ?? "success") : "skipped";
     }
@@ -143,6 +165,7 @@ describe("release dependency graph after intentionally skipped macOS signing", (
   test("stable and every prerelease reach validation and draft publication", () => {
     for (const channel of ["stable", "alpha", "beta", "rc"]) {
       const results = graph({ channel });
+      expect(results["sign-macos"]).toBe(channel === "stable" ? "success" : "skipped");
       expect(results["validate-linux-packages"]).toBe("success");
       expect(results.publish).toBe("success");
       expect(results["finalize-rehearsal"]).toBe("skipped");
@@ -153,9 +176,10 @@ describe("release dependency graph after intentionally skipped macOS signing", (
       const results = graph({ channel: "stable", version });
       expect(results["sign-macos"]).toBe("skipped");
       expect(results.publish).toBe("success");
-      expect(graph({ channel: "stable", version }, { "sign-macos": "failure" }).publish).toBe("skipped");
+      expect(eligible("assemble", { "sign-macos": "failure" }, { version })).toBe(false);
     }
     for (const version of ["1.0.0", "2.0.0", "10.0.0"]) {
+      expect(graph({ version })["sign-macos"]).toBe("success");
       expect(graph({ channel: "stable", version }, { "sign-macos": "skipped" }).publish).toBe("skipped");
     }
     const gate = "needs.release-context.outputs.channel == 'stable' && !startsWith(needs.release-context.outputs.version, '0.')";
@@ -192,8 +216,11 @@ describe("release dependency graph after intentionally skipped macOS signing", (
       }
     }
   });
-  test("publication retains tag-push restrictions after the status override", () => {
-    expect(graph({ channel: "stable", event: "workflow_dispatch" }).publish).toBe("skipped");
-    expect(graph({ channel: "stable", ref: "refs/heads/main" }).publish).toBe("skipped");
+  test("only non-rehearsal tag pushes can sign and publish", () => {
+    for (const options of [{ event: "workflow_dispatch" }, { ref: "refs/heads/main" }, { rehearsal: true }]) {
+      const results = graph(options);
+      expect(results["sign-macos"]).toBe("skipped");
+      expect(results.publish).toBe("skipped");
+    }
   });
 });

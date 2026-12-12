@@ -1,6 +1,7 @@
+// scripts/assemble-release-artifacts.test.js
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -96,5 +97,49 @@ describe("release artifact assembly", () => {
     expect(() => assembleReleaseArtifacts(downloads, output, version)).toThrow(
       "two build jobs produced an asset named THIRD_PARTY_NOTICES.txt",
     );
+  });
+});
+
+describe("release artifact collection", () => {
+  const version = JSON.parse(readFileSync("package.json", "utf8")).version;
+
+  function collect(output, paths) {
+    return spawnSync("bun", ["run", "scripts/collect-release-artifacts.js", output], {
+      encoding: "utf8",
+      env: { ...process.env, TAURI_ARTIFACT_PATHS: JSON.stringify(paths) },
+    });
+  }
+
+  test("validates every entry before copying the first installer", () => {
+    const work = temporaryDirectory();
+    const bundle = join(work, "bundle", "msi");
+    mkdirSync(bundle, { recursive: true });
+    const msi = join(bundle, `Unfocus_${version}_x64_en-US.msi`);
+    const zip = join(bundle, "unexpected.zip");
+    const empty = join(bundle, `Unfocus_${version}_x64-setup.exe`);
+    const output = join(work, "output");
+    writeFileSync(msi, "installer");
+    writeFileSync(zip, "archive");
+    writeFileSync(empty, "");
+
+    for (const invalid of [zip, null, "", 123, empty, join(bundle, "missing.dmg"), msi]) {
+      const result = collect(output, [msi, invalid]);
+      expect(result.status).toBe(1);
+      expect(existsSync(output) ? readdirSync(output) : []).toEqual([]);
+    }
+  });
+
+  test("recognizes the macOS app directory and stages only the DMG", () => {
+    const work = temporaryDirectory();
+    const app = join(work, "bundle", "macos", "Unfocus.app");
+    const dmg = join(work, "bundle", "dmg");
+    const output = join(work, "output");
+    const filename = `Unfocus_${version}_x64.dmg`;
+    mkdirSync(app, { recursive: true });
+    mkdirSync(dmg, { recursive: true });
+    writeFileSync(join(dmg, filename), "disk image");
+    expect(collect(output, [app]).status).toBe(1);
+    expect(collect(output, [app, join(dmg, filename)]).status).toBe(0);
+    expect(readdirSync(output)).toEqual([filename]);
   });
 });

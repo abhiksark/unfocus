@@ -1,3 +1,4 @@
+// scripts/finalize-release-artifacts.test.js
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
@@ -229,6 +230,19 @@ describe("Linux update signing boundary", () => {
 });
 
 describe("release finalization", () => {
+  test("rejects a zero-byte MSI even with a matching checksum and package evidence", async () => {
+    const version = "0.7.0";
+    const { directory } = baseCandidate(version);
+    const installer = join(directory, `Unfocus_${version}_x64_en-US.msi`);
+    const checksums = join(directory, "SHA256SUMS");
+    const original = sha256(readFileSync(installer));
+    writeFileSync(installer, "");
+    writeFileSync(checksums, readFileSync(checksums, "utf8").replace(original, sha256("")));
+    const evidence = packageEvidence(directory, version);
+    await expect(verifyFinalRelease(directory, directory, evidence.path, null, version))
+      .rejects.toThrow("checksummed asset is empty");
+  });
+
   test("emits the exact 14-file beta inventory and checksums after signature verification", async () => {
     const { candidate, evidence, staging, publicKey } = await signedFixture();
     const output = join(temporaryDirectory("final-parent"), "final");

@@ -1,4 +1,5 @@
-import { loadDependencyExceptions } from "./check-dependency-exceptions.js";
+// scripts/audit-rust.js
+import { loadDependencyExceptions, requireAuditStatus } from "./check-dependency-exceptions.js";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -21,6 +22,12 @@ const vulnerabilities = report?.vulnerabilities?.list;
 if (!Array.isArray(vulnerabilities)) {
   throw new Error("cargo audit returned an invalid vulnerability list");
 }
+const { count, found } = report.vulnerabilities;
+if (count !== vulnerabilities.length || found !== (count > 0)) {
+  throw new Error("cargo audit returned an inconsistent vulnerability summary");
+}
+// Without --deny, informational warnings alone do not cause exit 1.
+requireAuditStatus("cargo audit", audit, found);
 if (!report?.warnings || typeof report.warnings !== "object" || Array.isArray(report.warnings)) {
   throw new Error("cargo audit returned an invalid warning map");
 }
@@ -29,22 +36,20 @@ if (!report?.warnings || typeof report.warnings !== "object" || Array.isArray(re
 // suppression. Every other advisory-bearing warning category (including
 // `unsound`) participates in the exact, expiring exception policy. A new
 // warning shape fails closed instead of disappearing silently.
-const unmaintainedWarnings = report.warnings.unmaintained;
-if (unmaintainedWarnings !== undefined && !Array.isArray(unmaintainedWarnings)) {
-  throw new Error("cargo audit returned invalid unmaintained warnings");
-}
-const unmaintained = unmaintainedWarnings ?? [];
-const warningAdvisories = Object.entries(report.warnings).flatMap(([kind, entries]) => {
-  if (kind === "unmaintained") return [];
+const advisories = [...vulnerabilities];
+for (const [kind, entries] of Object.entries(report.warnings)) {
   if (!Array.isArray(entries)) throw new Error(`cargo audit returned invalid ${kind} warnings`);
   for (const entry of entries) {
+    if (kind === "yanked") {
+      throw new Error(`cargo audit reported a yanked crate: ${entry?.package?.name ?? "unknown"}`);
+    }
     if (typeof entry?.advisory?.id !== "string") {
       throw new Error(`cargo audit returned a ${kind} warning without an advisory identifier`);
     }
+    if (kind !== "unmaintained") advisories.push(entry);
   }
-  return entries;
-});
-const advisories = [...vulnerabilities, ...warningAdvisories];
+}
+const unmaintained = report.warnings.unmaintained ?? [];
 
 const exceptions = loadDependencyExceptions().filter((exception) => exception.ecosystem === "rust");
 const allowed = new Set(exceptions.map((exception) => exception.id));
@@ -62,9 +67,6 @@ if (unapproved.length > 0) {
 }
 if (unused.length > 0) {
   throw new Error(`unused Rust dependency exception(s): ${unused.map(({ id }) => id).join(", ")}`);
-}
-if (audit.exitCode !== 0 && advisories.length === 0) {
-  throw new Error(`cargo audit failed${stderr ? `: ${stderr}` : ""}`);
 }
 
 console.log(

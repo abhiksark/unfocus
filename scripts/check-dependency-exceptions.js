@@ -1,3 +1,4 @@
+// scripts/check-dependency-exceptions.js
 import { readFileSync } from "node:fs";
 
 const exceptionFile = new URL("../.github/dependency-exceptions.json", import.meta.url);
@@ -39,6 +40,13 @@ export function loadDependencyExceptions(now = new Date()) {
   }
 
   return document.exceptions;
+}
+
+export function requireAuditStatus(tool, audit, hasFindings) {
+  if (audit.signalCode || audit.exitCode !== (hasFindings ? 1 : 0)) {
+    const status = audit.signalCode || `exit ${audit.exitCode}`;
+    throw new Error(`${tool} failed with ${status} or returned an inconsistent report`);
+  }
 }
 
 if (import.meta.main) {

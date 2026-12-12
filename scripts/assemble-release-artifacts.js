@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+// scripts/assemble-release-artifacts.js
 
 import { createHash } from "node:crypto";
 import {
@@ -69,7 +70,9 @@ export function verifyChecksums(directory, expectedNames) {
     if (!expectedNames.includes(name)) throw new Error(`unexpected SHA256SUMS entry: ${name}`);
     seen.add(name);
     const path = join(directory, name);
-    if (!existsSync(path) || !lstatSync(path).isFile()) throw new Error(`checksummed asset is missing: ${name}`);
+    const asset = lstatSync(path, { throwIfNoEntry: false });
+    if (!asset?.isFile()) throw new Error(`checksummed asset is missing: ${name}`);
+    if (asset.size <= 0) throw new Error(`checksummed asset is empty: ${name}`);
     const actualHash = sha256(path);
     actualHashes.set(name, actualHash);
     if (actualHash !== expectedHash) {

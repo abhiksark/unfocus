@@ -1,47 +1,43 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { basename, resolve, sep } from "node:path";
+// scripts/collect-release-artifacts.js
+import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { expectedReleaseFilenames } from "./assemble-release-artifacts.js";
 import { finalizeDebianPackage } from "./debian-package.js";
+import { resolveArtifactPaths } from "./verify-macos-bundle-signature.js";
 
 const outputDirectory = resolve(process.argv[2] ?? "release-artifacts");
-const encodedPaths = process.env.TAURI_ARTIFACT_PATHS;
-
-if (!encodedPaths) throw new Error("TAURI_ARTIFACT_PATHS is required");
-
-const artifactPaths = JSON.parse(encodedPaths);
-if (!Array.isArray(artifactPaths)) throw new Error("Tauri artifact paths must be a JSON array");
-
-const releaseExtension = /\.(appimage|deb|dmg|exe|msi|rpm)$/i;
-const selected = artifactPaths.filter((artifactPath) => {
-  if (typeof artifactPath !== "string") return false;
-  const resolvedPath = resolve(artifactPath);
-  const pathParts = resolvedPath.split(sep);
-  return pathParts.includes("bundle") && releaseExtension.test(resolvedPath);
-});
-
-if (selected.length === 0) {
-  throw new Error("Tauri did not report any distributable bundle artifacts");
-}
-
-mkdirSync(outputDirectory, { recursive: true });
-const copiedNames = new Set();
+const artifactPaths = resolveArtifactPaths(process.env.TAURI_ARTIFACT_PATHS);
 const canonicalVersion = JSON.parse(readFileSync(resolve("package.json"), "utf8")).version;
-const artifacts = selected.map((artifactPath) => {
-  const source = resolve(artifactPath);
-  if (!statSync(source).isFile()) throw new Error(`release artifact is not a file: ${source}`);
+const bundles = new Set(expectedReleaseFilenames(canonicalVersion).filter((name) =>
+  /\.(AppImage|deb|dmg|exe|msi|rpm)$/.test(name)
+));
+const seen = new Set();
+const artifacts = [];
 
+for (const path of artifactPaths) {
+  const source = resolve(path);
   const filename = basename(source);
-  if (copiedNames.has(filename)) throw new Error(`duplicate release artifact name: ${filename}`);
-  if (existsSync(resolve(outputDirectory, filename))) {
+  const parent = dirname(source);
+  if (!isAbsolute(path) || basename(dirname(parent)) !== "bundle") {
+    throw new Error(`expected an absolute Tauri bundle path: ${path}`);
+  }
+  if (seen.has(filename)) throw new Error(`duplicate release artifact name: ${filename}`);
+  seen.add(filename);
+  const stat = lstatSync(source);
+  // The macOS verification step checks this directory before DMG collection.
+  if (filename === "Unfocus.app" && basename(parent) === "macos" && stat.isDirectory()) continue;
+  if (!bundles.has(filename)) throw new Error(`unexpected release artifact: ${filename}`);
+  if (!stat.isFile() || stat.size <= 0) throw new Error(`expected a nonempty release file: ${source}`);
+  if (lstatSync(resolve(outputDirectory, filename), { throwIfNoEntry: false })) {
     throw new Error(`release artifact destination already exists: ${filename}`);
   }
-  copiedNames.add(filename);
-  return { filename, source };
-});
+  artifacts.push({ filename, source });
+}
 
+if (artifacts.length === 0) throw new Error("Tauri did not report any distributable bundle artifacts");
+mkdirSync(outputDirectory, { recursive: true });
 for (const { filename, source } of artifacts) {
-  if (filename.toLowerCase().endsWith(".deb")) {
-    finalizeDebianPackage(source, canonicalVersion);
-  }
-  copyFileSync(source, resolve(outputDirectory, filename));
+  if (filename.endsWith(".deb")) finalizeDebianPackage(source, canonicalVersion);
+  copyFileSync(source, resolve(outputDirectory, filename), constants.COPYFILE_EXCL);
   console.log(`collected ${filename}`);
 }

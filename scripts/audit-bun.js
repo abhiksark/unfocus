@@ -1,4 +1,5 @@
-import { loadDependencyExceptions } from "./check-dependency-exceptions.js";
+// scripts/audit-bun.js
+import { loadDependencyExceptions, requireAuditStatus } from "./check-dependency-exceptions.js";
 import { fileURLToPath } from "node:url";
 
 const decoder = new TextDecoder();
@@ -24,14 +25,15 @@ if (report === null || typeof report !== "object" || Array.isArray(report)) {
 }
 
 const advisories = Object.entries(report).flatMap(([packageName, entries]) => {
-  if (!Array.isArray(entries)) throw new Error(`bun audit returned invalid entries for ${packageName}`);
+  if (!packageName || !Array.isArray(entries) || entries.length === 0) throw new Error(`bun audit returned invalid entries for ${packageName}`);
   return entries.map((entry) => {
-    const match = typeof entry.url === "string" ? entry.url.match(/\/(GHSA-[\w-]+)$/) : null;
+    const match = typeof entry?.url === "string" ? entry.url.match(/\/(GHSA-[\w-]+)$/) : null;
     if (!match) throw new Error(`bun audit returned an advisory without a GHSA identifier`);
     return { ...entry, packageName, advisoryId: match[1] };
   });
 });
 
+requireAuditStatus("bun audit", audit, advisories.length > 0);
 const exceptions = loadDependencyExceptions().filter(
   (exception) => exception.ecosystem === "javascript"
 );
@@ -50,9 +52,6 @@ if (unapproved.length > 0) {
 }
 if (unused.length > 0) {
   throw new Error(`unused JavaScript dependency exception(s): ${unused.map(({ id }) => id).join(", ")}`);
-}
-if (audit.exitCode !== 0 && advisories.length === 0) {
-  throw new Error(`bun audit failed${stderr ? `: ${stderr}` : ""}`);
 }
 
 console.log(`Bun audit passed with ${advisories.length} exact, expiring exception(s)`);

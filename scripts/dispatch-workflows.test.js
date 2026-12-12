@@ -1,3 +1,4 @@
+// scripts/dispatch-workflows.test.js
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +12,44 @@ function workflow(name) {
 
 function occurrences(contents, value) {
   return contents.split(value).length - 1;
+}
+
+function checkDispatchSteps(contents, expected) {
+  const steps = Object.values(Bun.YAML.parse(contents).jobs)
+    .flatMap((job) => job.steps)
+    .filter((step) => step.run?.includes("gh api --method POST"));
+  expect(steps).toHaveLength(expected);
+  const stubs = `
+    git() {
+      case "$*" in
+        "fetch --no-tags origin +refs/tags/$TAG_NAME:refs/tags/$TAG_NAME") fetched=$REMOTE_COMMIT ;;
+        "rev-parse --verify $TAG_NAME^{commit}") echo "$fetched" ;;
+        *) return 1 ;;
+      esac
+    }
+    jq() { echo '{}'; }
+    gh() { read -r payload; echo dispatched; }
+  `;
+  for (const step of steps) {
+    expect(step.env.TAG_NAME).toBe("${{ steps.release.outputs.tag_name }}");
+    expect(step.env.TARGET_COMMIT).toBe("${{ steps.release.outputs.target_commit }}");
+    for (const moved of [false, true]) {
+      const result = Bun.spawnSync([Bun.which("bash"), "--noprofile", "--norc", "-c", stubs + step.run], {
+        env: {
+          PATH: "/no-external-commands",
+          GH_TOKEN: "fixture",
+          GITHUB_REPOSITORY: "fixture/unfocus",
+          RELEASE_ID: "42",
+          TAG_NAME: "v1.0.0",
+          TARGET_COMMIT: "a".repeat(40),
+          REMOTE_COMMIT: (moved ? "b" : "a").repeat(40),
+        },
+      });
+      expect(result.stdout.toString().trim()).toBe(moved ? "" : "dispatched");
+      expect(result.exitCode).toBe(moved ? 1 : 0);
+      if (moved) expect(result.stderr.toString()).toContain("moved after release validation");
+    }
+  }
 }
 
 describe("release dispatch workflow immutability", () => {
@@ -31,9 +70,8 @@ describe("release dispatch workflow immutability", () => {
       expect(occurrences(contents, "Release target_commitish must be an exact lowercase commit SHA.")).toBe(expected);
       expect(occurrences(contents, "[ \"$TAG_COMMIT\" = \"$TARGET_COMMIT\" ] || {")).toBe(2);
       expect(contents).toContain("$TAG does not point to the release target commit.");
-      expect(contents).toContain("$TAG_NAME moved after release validation; refusing to dispatch.");
       expect(contents).toContain("echo \"target_commit=$TARGET_COMMIT\"");
-      expect(occurrences(contents, "git fetch --no-tags origin \"+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME\"")).toBe(1);
+      checkDispatchSteps(contents, expected);
     });
   }
 
@@ -51,10 +89,8 @@ describe("release dispatch workflow immutability", () => {
       expect(occurrences(contents, "TARGET_COMMITISH=$(jq -r '.target_commitish // empty'")).toBe(expected);
       expect(occurrences(contents, "Release target_commitish must be an exact lowercase commit SHA.")).toBe(expected);
       expect(occurrences(contents, "[ \"$TAG_COMMIT\" = \"$TARGET_COMMIT\" ] || {")).toBe(4);
-      expect(contents).toContain("$TAG_NAME moved after release validation; refusing to relay.");
-      expect(contents).toContain("$TAG_NAME moved after release validation; refusing to dispatch.");
       expect(occurrences(contents, "echo \"target_commit=$TARGET_COMMIT\"")).toBe(expected);
-      expect(occurrences(contents, "git fetch --no-tags origin \"+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME\"")).toBe(expected);
+      checkDispatchSteps(contents, expected);
     });
   }
 });
