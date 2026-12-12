@@ -9,11 +9,7 @@
     remainingAt,
     type OverlayClockAnchor
   } from "$lib/overlay-clock";
-  import {
-    OVERLAY_REGION_LABEL,
-    overlayAnnouncement,
-    overlayCountdownLabel
-  } from "$lib/overlay-a11y";
+  import { overlayAnnouncement, overlayCountdownLabel } from "$lib/overlay-a11y";
   import {
     BREAK_SCENE_IMAGE_URL,
     breakScenePeriodForRun,
@@ -169,16 +165,8 @@
     // emitting window, so scope the subscription to this window's label.
     const ownLabel = getCurrentWindow().label;
 
-    void waitForArtworkDecode()
-      .then(async () => {
-        if (!disposed) await invoke("overlay_scene_ready");
-      })
-      .catch((value: unknown) => {
-        if (!disposed) syncError = `Native scene readiness unavailable: ${errorMessage(value)}`;
-      });
-
     function register<T>(eventName: string, handler: (payload: T) => void) {
-      void listen<T>(eventName, (event) => handler(event.payload), { target: ownLabel })
+      return listen<T>(eventName, (event) => handler(event.payload), { target: ownLabel })
         .then((stopListening) => {
           if (disposed) stopListening();
           else unlisteners.push(stopListening);
@@ -188,22 +176,30 @@
         });
     }
 
-    register<OverlayTick>("unfocus-overlay-tick", (payload) => {
+    const ticks = register<OverlayTick>("unfocus-overlay-tick", (payload) => {
       if (payload.runId !== runId || !Number.isFinite(payload.remainingMs)) return;
       const sampledAt = performance.now();
       nativeClock = anchorFromRemaining(durationMs, payload.remainingMs, sampledAt);
       monotonicNowMs = sampledAt;
     });
-    register<OverlayRunEvent>("unfocus-overlay-complete", (payload) => {
+    const completion = register<OverlayRunEvent>("unfocus-overlay-complete", (payload) => {
       if (payload.runId !== runId) return;
       const sampledAt = performance.now();
       nativeClock = anchorFromRemaining(durationMs, 0, sampledAt);
       monotonicNowMs = sampledAt;
     });
-    register<OverlayRunEvent>("unfocus-overlay-closing", (payload) => {
+    const closing = register<OverlayRunEvent>("unfocus-overlay-closing", (payload) => {
       if (payload.runId !== runId) return;
       beginDismissing();
     });
+
+    void Promise.all([ticks, completion, closing, waitForArtworkDecode()])
+      .then(async () => {
+        if (!disposed) await invoke("overlay_scene_ready");
+      })
+      .catch((value: unknown) => {
+        if (!disposed) syncError = `Native scene readiness unavailable: ${errorMessage(value)}`;
+      });
 
     return () => {
       disposed = true;
@@ -222,7 +218,7 @@
   class:complete
   class:final-seconds={finalSeconds}
   class:returning={scenePhase === "returning"}
-  aria-label={OVERLAY_REGION_LABEL}
+  aria-label="Eye break"
   data-scene-period={scenePeriod}
   data-scene-phase={scenePhase}
   style={presentationStyle}

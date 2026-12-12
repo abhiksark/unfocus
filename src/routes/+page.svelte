@@ -54,6 +54,7 @@
   import {
     createReminderOperationGate,
     pauseActionCommand,
+    reminderActionConfirmation,
     reminderCapabilityAvailable,
     type ReminderActionCommand,
     type ReminderStatus
@@ -547,17 +548,6 @@
     await cuePreviewController.close();
   }
 
-  function reminderSuccessMessage(command: ReminderActionCommand): string {
-    switch (command) {
-      case "pause_reminders":
-        return "Reminders paused for 30 minutes.";
-      case "resume_reminders":
-        return "Reminders resumed.";
-      case "take_break_now":
-        return "Break started.";
-    }
-  }
-
   async function runReminderAction(command: ReminderActionCommand) {
     const capability =
       command === "take_break_now" ? "takeBreakEnabled" : "pauseActionEnabled";
@@ -588,9 +578,18 @@
       if (result.settled.status === "fulfilled") {
         reminderStatus = result.settled.value;
         reminderStatusError = null;
-        reminderActionResult = reminderSuccessMessage(command);
+        reminderActionResult = reminderActionConfirmation(command, reminderStatus);
       } else {
         reminderActionError = errorMessage(result.settled.reason);
+        const current = await settleLatestRequest(reminderRequests, () =>
+          invoke<ReminderStatus>("get_reminder_status")
+        );
+        if (!current.latest) return;
+        if (current.settled.status === "fulfilled") {
+          reminderStatus = current.settled.value;
+        } else {
+          reminderStatusError = errorMessage(current.settled.reason);
+        }
       }
     } finally {
       reminderActionPending = null;
@@ -1171,7 +1170,7 @@
     <div class="view-shell" hidden={dashboardView !== "history"}>
       <HistoryView
         {dayStartHour}
-        active={dashboardView === "history"}
+        active={dashboardVisible && dashboardView === "history"}
         onBack={(restoreFocus) => void returnFromHistory(restoreFocus)}
       />
     </div>

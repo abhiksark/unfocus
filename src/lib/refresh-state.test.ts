@@ -1,6 +1,6 @@
+// src/lib/refresh-state.test.ts
 import { describe, expect, test } from "bun:test";
 import {
-  refreshDisplayAsOfMs,
   refreshFailed,
   refreshLoading,
   refreshSucceeded,
@@ -52,8 +52,6 @@ describe("refresh state", () => {
     });
     expect(once.data).toBe(data);
     expect(twice.data).toBe(data);
-    expect(refreshDisplayAsOfMs(once, 9_000)).toBe(1_000);
-    expect(refreshDisplayAsOfMs(twice, 15_000)).toBe(1_000);
   });
 
   test("stale to fresh captures the new payload and timestamp", () => {
@@ -68,7 +66,6 @@ describe("refresh state", () => {
       asOfMs: 8_000
     });
     expect(fresh.data).toBe(recovered);
-    expect(refreshDisplayAsOfMs(fresh, 9_000)).toBe(9_000);
     expect(previous.status).toBe("stale");
   });
 

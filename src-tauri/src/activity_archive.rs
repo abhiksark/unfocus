@@ -1,3 +1,4 @@
+// src-tauri/src/activity_archive.rs
 //! Cold storage for activity segments aged out of the 24-hour hot window.
 //!
 //! Chunks are fixed 30-day epoch blocks, not calendar months: this crate has
@@ -20,7 +21,7 @@ use crate::activity::{
     HISTORY_SCHEMA_VERSION,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -103,13 +104,11 @@ fn persisted_from_segments(segments: &[Segment]) -> PersistedActivityHistory {
     }
 }
 
-/// Merge segments into their chunks. Returns Err if an existing chunk cannot
-/// be read or any write fails; the caller must then keep those segments hot
-/// and retry later.
-///
-/// Merging is idempotent: re-archiving a segment already present in its chunk
-/// (as happens on a retry after a partial failure) does not duplicate it.
-pub(crate) fn archive_segments(config_dir: &Path, segments: &[Segment]) -> io::Result<()> {
+/// Retry only the keys that failed. A damaged chunk must not stall other months.
+pub(crate) fn archive_segments(
+    config_dir: &Path,
+    segments: &[Segment],
+) -> Result<(), BTreeSet<u64>> {
     let mut by_key: BTreeMap<u64, Vec<Segment>> = BTreeMap::new();
     for &segment in segments {
         by_key
@@ -118,15 +117,26 @@ pub(crate) fn archive_segments(config_dir: &Path, segments: &[Segment]) -> io::R
             .push(segment);
     }
 
+    let mut failed = BTreeSet::new();
     for (key, new_segments) in by_key {
-        let path = chunk_path(config_dir, key);
-        let mut merged = read_chunk_for_update(&path)?;
-        merged.extend(new_segments);
-        merged.sort_by_key(|segment| (segment.start_ms, segment.end_ms, segment.kind as u8));
-        merged.dedup();
-        persist_history(&path, &persisted_from_segments(&merged))?;
+        if let Err(error) = merge_chunk(&chunk_path(config_dir, key), new_segments) {
+            eprintln!("could not archive activity chunk {key}: {error}; will retry");
+            failed.insert(key);
+        }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed)
+    }
+}
+
+fn merge_chunk(path: &Path, new_segments: Vec<Segment>) -> io::Result<()> {
+    let mut merged = read_chunk_for_update(path)?;
+    merged.extend(new_segments);
+    merged.sort_by_key(|segment| (segment.start_ms, segment.end_ms, segment.kind as u8));
+    merged.dedup();
+    persist_history(path, &persisted_from_segments(&merged))
 }
 
 /// Every archived segment overlapping `[start_ms, end_ms)`, oldest first.

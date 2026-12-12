@@ -1,3 +1,4 @@
+// src-tauri/src/overlay/mod.rs
 mod labels;
 mod lifecycle;
 #[cfg(target_os = "macos")]
@@ -434,7 +435,8 @@ impl OverlayController {
         self.send(OverlayCommand::Dismiss(run_id))
     }
 
-    fn cancel_all(&self) -> Result<(), String> {
+    fn supersede(&self, close: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        close()?;
         self.send(OverlayCommand::CancelAll)
     }
 
@@ -641,33 +643,41 @@ fn process_startup_overlay_cleanups(
     }
 }
 
-fn process_unexpected_overlay_cleanups(
+fn cleanup_siblings(
     app: &AppHandle,
+    close_origins: &OverlayCloseOrigins,
+    pending: &PendingCleanup,
+    prefix: &str,
+) -> Result<(), String> {
+    cleanup_before_sibling_close(
+        || prepare_unexpected_overlay_teardown(app, &pending.target),
+        |error| {
+            eprintln!(
+                "overlay cleanup after unexpected close of {} failed: {error}",
+                pending.target
+            );
+        },
+        || {
+            close_overlay_windows_confirmed(
+                app,
+                close_origins,
+                Some(prefix),
+                "one overlay in the run was closed",
+            )
+        },
+    )
+}
+
+fn process_unexpected_overlay_cleanups(
     close_origins: &OverlayCloseOrigins,
     runs: &mut Vec<OverlayRunLifecycle>,
     pending_cleanups: &mut Vec<PendingCleanup>,
+    now: Instant,
+    mut cleanup: impl FnMut(&PendingCleanup, &str) -> Result<(), String>,
 ) {
-    let (completed, exhausted) =
-        process_pending_cleanups(pending_cleanups, Instant::now(), |pending| {
-            let prefix = format!("overlay-{}-", pending.run_id);
-            cleanup_before_sibling_close(
-                || prepare_unexpected_overlay_teardown(app, &pending.target),
-                |error| {
-                    eprintln!(
-                        "overlay cleanup after unexpected close of {} failed: {error}",
-                        pending.target
-                    );
-                },
-                || {
-                    close_overlay_windows_confirmed(
-                        app,
-                        close_origins,
-                        Some(&prefix),
-                        "one overlay in the run was closed",
-                    )
-                },
-            )
-        });
+    let (completed, exhausted) = process_pending_cleanups(pending_cleanups, now, |pending| {
+        cleanup(pending, &format!("overlay-{}-", pending.run_id))
+    });
 
     for run_id in completed.into_iter().chain(exhausted.iter().copied()) {
         close_origins.cancel_unexpected(run_id);
@@ -809,7 +819,13 @@ fn run_overlay_worker(
                 || !pending_startup_cleanups.is_empty(),
         );
         process_startup_overlay_cleanups(&app, &close_origins, &mut pending_startup_cleanups);
-        process_unexpected_overlay_cleanups(&app, &close_origins, &mut runs, &mut pending_cleanups);
+        process_unexpected_overlay_cleanups(
+            &close_origins,
+            &mut runs,
+            &mut pending_cleanups,
+            Instant::now(),
+            |pending, prefix| cleanup_siblings(&app, &close_origins, pending, prefix),
+        );
         process_overlay_runs(&app, &close_origins, &mut runs, Instant::now());
         occupancy.set_active(
             !runs.is_empty()
@@ -855,7 +871,7 @@ pub(crate) async fn show_overlay_test(
     let app = window.app_handle().clone();
     let controller = controller.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        show_overlay_if_idle(&app, &controller, duration_seconds)
+        show_overlay_if_idle(&app, &controller, duration_seconds).map(|start| start.window_count)
     })
     .await
     .map_err(|error| format!("overlay preview task failed: {error}"))?
@@ -902,6 +918,25 @@ mod tests {
             completed: false,
             closing_emitted: false,
         }
+    }
+
+    #[test]
+    fn a_failed_preview_close_keeps_the_existing_lifecycle_armed() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let controller = OverlayController {
+            sender,
+            close_origins: OverlayCloseOrigins::default(),
+            occupancy: Arc::default(),
+        };
+        assert!(controller
+            .supersede(|| Err("still visible".into()))
+            .is_err());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        controller.supersede(|| Ok(())).unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(OverlayCommand::CancelAll)));
     }
 
     #[test]
@@ -958,6 +993,44 @@ mod tests {
                 .advance(dismissed_at + overlay_close_retry_delay(1))
                 .close
         );
+    }
+
+    #[test]
+    fn sibling_cleanup_retries_only_the_lost_run_and_preserves_other_deadlines() {
+        let now = Instant::now();
+        let origins = OverlayCloseOrigins::default();
+        let mut runs = vec![
+            registration_run(7, now),
+            registration_run(70, now + Duration::from_secs(3)),
+        ];
+        let expected = (runs[1].completes_at, runs[1].closes_at);
+        let mut pending = vec![PendingCleanup {
+            run_id: 7,
+            target: "overlay-7-0-2-20-90000".into(),
+            attempts: 0,
+            next_attempt_at: None,
+        }];
+        process_unexpected_overlay_cleanups(&origins, &mut runs, &mut pending, now, |_, prefix| {
+            assert_eq!(prefix, "overlay-7-");
+            Err("not closed yet".into())
+        });
+        assert_eq!(runs.len(), 2);
+        process_unexpected_overlay_cleanups(
+            &origins,
+            &mut runs,
+            &mut pending,
+            now + overlay_close_retry_delay(1),
+            |_, prefix| {
+                assert_eq!(prefix, "overlay-7-");
+                Ok(())
+            },
+        );
+        assert!(pending.is_empty());
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run_id, 70);
+        assert_eq!((runs[0].completes_at, runs[0].closes_at), expected);
+        assert!(runs[0].advance(expected.0).emit_complete);
+        assert!(runs[0].advance(expected.1).close);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// src/lib/overlay-clock.ts
 export type OverlayClockAnchor = {
   durationMs: number;
   initialRemainingMs: number;
@@ -18,7 +19,8 @@ export function createOverlayClock(
   return {
     durationMs,
     initialRemainingMs: clamp(deadlineMs - wallNowMs, 0, durationMs),
-    monotonicStartedAtMs: monotonicNowMs
+    // Hold the full duration during staging until the first native tick.
+    monotonicStartedAtMs: monotonicNowMs + Math.max(0, deadlineMs - wallNowMs - durationMs)
   };
 }
 
@@ -40,6 +42,8 @@ export function remainingAt(anchor: OverlayClockAnchor, monotonicNowMs: number):
 }
 
 export function presentationOffset(anchor: OverlayClockAnchor): number {
+  // The 2.4-second entrance would hide most of a short countdown.
+  if (anchor.durationMs <= 5_000) return anchor.durationMs;
   return anchor.durationMs - anchor.initialRemainingMs;
 }
 

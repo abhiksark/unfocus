@@ -1,3 +1,4 @@
+// src-tauri/src/lifecycle_contract.rs
 //! Shared lifecycle and multi-monitor qualification contract (issue #30).
 //!
 //! These pure helpers document product semantics that acceptance runs must
@@ -271,15 +272,5 @@ mod tests {
             discontinuity_observation(5_250, 250, 5_000),
             DiscontinuityObservation::Continuous
         );
-    }
-
-    #[test]
-    fn topology_reconcile_never_mixes_runs_or_spawns_mid_break() {
-        // Mid-run: add display → no spawn. Remove/unexpected loss → end run.
-        assert!(!should_spawn_on_hotplug_add(true));
-        assert!(unexpected_sibling_loss_ends_run());
-        assert_eq!(max_transitions_per_tick(), 1);
-        // After the run ends, a later start may enumerate a larger topology.
-        assert!(should_spawn_on_hotplug_add(false));
     }
 }

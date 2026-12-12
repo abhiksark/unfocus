@@ -1,3 +1,4 @@
+// src/lib/today-activity.ts
 /**
  * Rolling-window continuous activity and AFK summary from the native idle probe.
  * Observe-only: no keylogging and no effect on the break timer.
@@ -100,16 +101,6 @@ export function developerActivityRefreshPresentation(
   return { lifecycle, refreshError: null };
 }
 
-/**
- * Secondary line under the deep-work count.
- * Does not repeat the count already shown as the primary figure.
- */
-export function deepBlockCaption(count: number, minSeconds: number): string {
-  const threshold = formatActivityDuration(minSeconds);
-  if (count === 0) return `None yet · ≥${threshold} continuous`;
-  return `≥${threshold} continuous`;
-}
-
 /** Privacy and threshold footnote under the strip. */
 export function activityFootnote(afkThresholdSeconds: number): string {
   return `Keyboard and mouse presence only; nothing is keylogged. Pauses under ${formatActivityDuration(
@@ -155,45 +146,6 @@ export function isActivityWindowStarting(
   if (!Number.isFinite(activeSeconds) || !Number.isFinite(afkSeconds)) return false;
   if (activeSeconds < 0 || afkSeconds < 0) return false;
   return activeSeconds + afkSeconds < INITIAL_SUMMARY_SECONDS;
-}
-
-/**
- * Accessible description of the strip: active vs AFK presence across buckets.
- */
-export function stripAriaLabel(
-  activity: Pick<TodayActivity, "strip" | "windowLabel">,
-  refreshStatus: RefreshStatus = "fresh"
-): string {
-  const context =
-    refreshStatus === "stale"
-      ? `${activity.windowLabel}, last known`
-      : activity.windowLabel;
-  const buckets = activity.strip;
-  if (buckets.length === 0) {
-    return `${context}: no activity samples yet`;
-  }
-  const activeBuckets = buckets.filter((bucket) => bucket.activeRatio >= 0.5).length;
-  const afkBuckets = buckets.filter(
-    (bucket) => bucket.afkRatio >= 0.5 && bucket.activeRatio < 0.5
-  ).length;
-  return `${context}: ${activeBuckets} mostly-active and ${afkBuckets} mostly-away half-hour blocks`;
-}
-
-/** Visible endpoint for the strip; retained buckets must not end at "now". */
-export function stripEndpointLabel(refreshStatus: RefreshStatus): string {
-  return refreshStatus === "stale" ? "last known" : "now";
-}
-
-/** Height factor 0–1 for the active bar in a strip bucket. */
-export function stripActiveHeight(bucket: StripBucket): number {
-  if (!Number.isFinite(bucket.activeRatio)) return 0;
-  return Math.min(1, Math.max(0, bucket.activeRatio));
-}
-
-/** Height factor 0–1 for the AFK bar in a strip bucket. */
-export function stripAfkHeight(bucket: StripBucket): number {
-  if (!Number.isFinite(bucket.afkRatio)) return 0;
-  return Math.min(1, Math.max(0, bucket.afkRatio));
 }
 
 /** Hours between labeled ticks on the strip's time axis. */
@@ -249,7 +201,7 @@ export function stripAxisTicks(
 
   const cursor = new Date(startMs);
   cursor.setMinutes(0, 0, 0);
-  if (cursor.getTime() < startMs) cursor.setHours(cursor.getHours() + 1);
+  if (cursor.getTime() < startMs) cursor.setHours(cursor.getHours() + 1, 0, 0, 0);
 
   for (let step = 0; step < AXIS_MAX_STEPS && cursor.getTime() < nowMs; step += 1) {
     const hour = cursor.getHours();
@@ -284,7 +236,7 @@ export function stripAxisTicks(
         isDayStart
       });
     }
-    cursor.setHours(cursor.getHours() + 1);
+    cursor.setHours(cursor.getHours() + 1, 0, 0, 0);
   }
 
   return ticks;

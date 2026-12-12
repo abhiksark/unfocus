@@ -1,11 +1,70 @@
+// src-tauri/src/storage_recovery.rs
 use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Debug)]
+struct WorkerConnection<T> {
+    sender: mpsc::Sender<T>,
+    stopped: mpsc::Receiver<()>,
+}
+
+/// Close the only sender on exit so the worker drains accepted work even if
+/// the scheduler still holds a handle. A stuck disk must not hang Quit.
+#[derive(Debug)]
+pub(crate) struct PersistenceWorker<T>(Mutex<Option<WorkerConnection<T>>>);
+
+impl<T> PersistenceWorker<T> {
+    pub(crate) fn start(
+        name: &str,
+        run: impl FnOnce(mpsc::Receiver<T>) + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        T: Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (finished, stopped) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                run(receiver);
+                let _ = finished.send(());
+            })?;
+        Ok(Self(Mutex::new(Some(WorkerConnection { sender, stopped }))))
+    }
+
+    pub(crate) fn send(&self, message: T) -> bool {
+        self.0.lock().is_ok_and(|connection| {
+            connection
+                .as_ref()
+                .is_some_and(|worker| worker.sender.send(message).is_ok())
+        })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let Some(worker) = self.0.lock().unwrap_or_else(|err| err.into_inner()).take() else {
+            return;
+        };
+        drop(worker.sender);
+        if let Err(error) = worker.stopped.recv_timeout(Duration::from_secs(2)) {
+            eprintln!("could not confirm local storage was flushed on exit: {error}");
+        }
+    }
+}
+
+impl<T> Drop for PersistenceWorker<T> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 static QUARANTINE_FILE_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -192,6 +251,8 @@ fn sync_parent_after_replacement(path: &Path) {
 
 fn fail_replacement_if_injected(_path: &Path) -> io::Result<()> {
     #[cfg(test)]
+    wait_for_replacement_barrier(_path);
+    #[cfg(test)]
     if TEST_REPLACEMENT_FAILURES.lock().is_ok_and(|mut targets| {
         targets
             .iter()
@@ -278,23 +339,26 @@ pub(crate) fn replace_file_atomically(temp_path: &Path, path: &Path) -> io::Resu
 /// compare-and-swap semantics.
 pub(crate) fn canonical_bytes_unchanged(path: &Path, expected: &[u8]) -> io::Result<bool> {
     #[cfg(test)]
-    {
-        let barrier = TEST_REPLACEMENT_BARRIERS
-            .lock()
-            .ok()
-            .and_then(|mut barriers| {
-                barriers
-                    .iter()
-                    .position(|barrier| barrier.path == path)
-                    .map(|index| barriers.remove(index))
-            });
-        if let Some(barrier) = barrier {
-            let _ = barrier.started.send(());
-            let _ = barrier.release.recv();
-        }
-    }
+    wait_for_replacement_barrier(path);
 
     fs::read(path).map(|current| current == expected)
+}
+
+#[cfg(test)]
+fn wait_for_replacement_barrier(path: &Path) {
+    let barrier = TEST_REPLACEMENT_BARRIERS
+        .lock()
+        .ok()
+        .and_then(|mut barriers| {
+            barriers
+                .iter()
+                .position(|barrier| barrier.path == path)
+                .map(|index| barriers.remove(index))
+        });
+    if let Some(barrier) = barrier {
+        let _ = barrier.started.send(());
+        let _ = barrier.release.recv();
+    }
 }
 
 #[cfg(test)]

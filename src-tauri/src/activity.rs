@@ -1,3 +1,4 @@
+// src-tauri/src/activity.rs
 //! Continuous activity and AFK segmentation from idle-probe samples.
 //!
 //! Privacy boundary: only presence of input (OS idle seconds) is used. No
@@ -13,21 +14,22 @@
 //! nothing is lost to a failed write or a crash between the two.
 
 use crate::{
-    activity_archive::{archive_segments, prune_chunks, read_range, ARCHIVE_BLOCK_MS},
+    activity_archive::{archive_segments, chunk_key, prune_chunks, read_range, ARCHIVE_BLOCK_MS},
     storage_recovery::{
         canonical_bytes_unchanged, create_new_file_with_permissions, existing_file_permissions,
         quarantine_invalid_hard_link, replace_file_atomically, LoadFailure, LocalSnapshot,
-        StorageDiagnostic, StorageFailureCategory, StorageLoadHealth,
+        PersistenceWorker, StorageDiagnostic, StorageFailureCategory, StorageLoadHealth,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -36,12 +38,6 @@ use std::{
 pub(crate) const AFK_THRESHOLD_SECONDS: u64 = 5 * 60;
 /// Continuous active stretch at least this long counts as a deep block.
 pub(crate) const DEEP_BLOCK_MIN_SECONDS: u64 = 25 * 60;
-/// Long continuous active threshold for break presentation adaptation (#61).
-pub(crate) const LONG_ACTIVE_SECONDS: u64 = DEEP_BLOCK_MIN_SECONDS;
-/// Long AFK threshold for break presentation adaptation (#61).
-pub(crate) const LONG_AFK_SECONDS: u64 = AFK_THRESHOLD_SECONDS;
-/// Recent AFK still influences presentation this long after it ends (#61).
-pub(crate) const RECENT_AFK_GRACE_SECONDS: u64 = 2 * 60;
 /// Rolling observation window for the dashboard strip and totals.
 pub(crate) const ACTIVITY_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 /// How long raw history is kept on disk, distinct from the live window.
@@ -63,7 +59,7 @@ static HISTORY_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_HISTORY_PERSIST_FAILURE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ActivityKind {
     Active,
@@ -105,7 +101,7 @@ impl PersistedKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Segment {
     pub(crate) kind: ActivityKind,
     pub(crate) start_ms: u64,
@@ -211,12 +207,16 @@ impl ActivityTracker {
     /// decision belongs to the caller (see `archivable_segments` /
     /// `drop_archived`, driven by `ActivityTrackerHandle`).
     pub(crate) fn observe(&mut self, now_ms: u64, idle_seconds: Option<u64>) {
-        if let Some(previous) = self.last_sample_ms {
-            if now_ms < previous {
-                // Clock went backwards; drop history rather than corrupt spans.
-                self.segments.clear();
-                self.last_kind = None;
-            }
+        if self
+            .last_sample_ms
+            .is_some_and(|previous| now_ms < previous)
+        {
+            // Keep confirmed time and pending archives, but never count a repeated span twice.
+            self.segments.retain_mut(|segment| {
+                segment.end_ms = segment.end_ms.min(now_ms);
+                segment.start_ms < segment.end_ms
+            });
+            self.last_kind = None;
         }
 
         self.last_sample_ms = Some(now_ms);
@@ -290,12 +290,8 @@ impl ActivityTracker {
             .collect()
     }
 
-    /// Drop segments already confirmed archived. Mirrors
-    /// `archivable_segments`'s predicate exactly, so callers must archive
-    /// first; a segment straddling the cutoff is never truncated.
-    fn drop_archived(&mut self, now_ms: u64) {
-        let cutoff = self.window_cutoff(now_ms);
-        self.segments.retain(|segment| segment.end_ms > cutoff);
+    fn drop_archived(&mut self, archived: &HashSet<Segment>) {
+        self.segments.retain(|segment| !archived.contains(segment));
     }
 
     fn to_persisted(&self) -> PersistedActivityHistory {
@@ -317,55 +313,6 @@ impl ActivityTracker {
         PersistedActivityHistory {
             version: HISTORY_SCHEMA_VERSION,
             segments,
-        }
-    }
-
-    /// Snapshot for pure break-presentation adaptation (issue #61).
-    pub(crate) fn presentation_context(&self, now_ms: u64) -> ActivityPresentationContext {
-        if self.segments.is_empty() {
-            return ActivityPresentationContext {
-                history_available: false,
-                continuous_active_seconds: 0,
-                recent_afk_seconds: 0,
-            };
-        }
-
-        let continuous_active_seconds = self
-            .segments
-            .last()
-            .filter(|segment| {
-                segment.kind == ActivityKind::Active && self.last_kind == Some(ActivityKind::Active)
-            })
-            .map(|segment| {
-                let end = now_ms.max(segment.end_ms);
-                end.saturating_sub(segment.start_ms) / MILLIS_PER_SECOND
-            })
-            .unwrap_or(0);
-
-        let grace_ms = RECENT_AFK_GRACE_SECONDS.saturating_mul(MILLIS_PER_SECOND);
-        let mut recent_afk_seconds = 0_u64;
-        for segment in self.segments.iter().rev() {
-            if segment.kind != ActivityKind::Afk {
-                continue;
-            }
-            let end = if self.segments.last().is_some_and(|last| {
-                last.start_ms == segment.start_ms && last.end_ms == segment.end_ms
-            }) {
-                now_ms.max(segment.end_ms)
-            } else {
-                segment.end_ms
-            };
-            if now_ms.saturating_sub(end) > grace_ms {
-                break;
-            }
-            recent_afk_seconds = end.saturating_sub(segment.start_ms) / MILLIS_PER_SECOND;
-            break;
-        }
-
-        ActivityPresentationContext {
-            history_available: true,
-            continuous_active_seconds,
-            recent_afk_seconds,
         }
     }
 
@@ -458,14 +405,6 @@ impl ActivityTracker {
     }
 }
 
-/// Presence signals used only for break presentation (never the pure clock).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ActivityPresentationContext {
-    pub(crate) history_available: bool,
-    pub(crate) continuous_active_seconds: u64,
-    pub(crate) recent_afk_seconds: u64,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StripBucket {
@@ -533,12 +472,10 @@ fn bucket_occupancy(segments: &[Segment], start: u64, end: u64) -> RangeBucket {
 #[derive(Debug)]
 struct ActivityTrackerState {
     tracker: ActivityTracker,
-    path: PathBuf,
-    /// Directory `path` lives in; archives live beside the hot file in the
-    /// same directory.
-    config_dir: PathBuf,
-    last_persisted_at_ms: Option<u64>,
+    last_persist_attempt_ms: Option<u64>,
     last_retention_pruned_at_ms: Option<u64>,
+    persist_pending: bool,
+    prune_pending: bool,
 }
 
 #[derive(Debug)]
@@ -547,8 +484,16 @@ enum ActivityStorageState {
     Unavailable(LoadFailure),
 }
 
+#[derive(Debug)]
+enum ActivityWrite {
+    Flush,
+    #[cfg(test)]
+    Barrier(std::sync::mpsc::Sender<()>),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActivityTrackerHandle {
+    writer: Arc<OnceLock<PersistenceWorker<ActivityWrite>>>,
     inner: Arc<Mutex<ActivityStorageState>>,
     path: Arc<PathBuf>,
     config_dir: Arc<PathBuf>,
@@ -569,12 +514,61 @@ impl ActivityTrackerHandle {
             Ok(state) => ActivityStorageState::Available(state),
             Err(failure) => ActivityStorageState::Unavailable(failure),
         };
-        Self {
+        Self::from_state(path, config_dir.to_path_buf(), state)
+    }
+
+    fn from_state(path: PathBuf, config_dir: PathBuf, state: ActivityStorageState) -> Self {
+        let handle = Self {
+            writer: Arc::new(OnceLock::new()),
             inner: Arc::new(Mutex::new(state)),
             path: Arc::new(path),
-            config_dir: Arc::new(config_dir.to_path_buf()),
+            config_dir: Arc::new(config_dir),
             recovery: Arc::new(Mutex::new(())),
+        };
+        if let Err(error) = handle.start_writer() {
+            handle.publish_failure(error);
         }
+        handle
+    }
+
+    fn start_writer(&self) -> Result<(), LoadFailure> {
+        if self.writer.get().is_some() {
+            return Ok(());
+        }
+        let inner = Arc::clone(&self.inner);
+        let path = Arc::clone(&self.path);
+        let config_dir = Arc::clone(&self.config_dir);
+        let writer = PersistenceWorker::start("activity-persistence", move |receiver| {
+            for message in receiver {
+                match message {
+                    ActivityWrite::Flush => flush_history(&inner, &path, &config_dir),
+                    #[cfg(test)]
+                    ActivityWrite::Barrier(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        })
+        .map_err(|error| {
+            LoadFailure::read(format!("could not start activity persistence: {error}"))
+        })?;
+        let _ = self.writer.set(writer);
+        Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let Some(writer) = self.writer.get() else {
+            return;
+        };
+        // Quit can land between periodic writes. Leave untouched or unavailable files alone.
+        if let Ok(mut storage) = self.inner.lock() {
+            if let ActivityStorageState::Available(state) = &mut *storage {
+                if state.last_persist_attempt_ms.is_some() && !state.persist_pending {
+                    state.persist_pending = writer.send(ActivityWrite::Flush);
+                }
+            }
+        }
+        writer.shutdown();
     }
 
     #[cfg(test)]
@@ -596,23 +590,30 @@ impl ActivityTrackerHandle {
     #[cfg(test)]
     fn new_with_path(tracker: ActivityTracker, path: PathBuf) -> Self {
         let config_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        Self {
-            inner: Arc::new(Mutex::new(ActivityStorageState::Available(
-                ActivityTrackerState {
-                    tracker,
-                    path: path.clone(),
-                    config_dir: config_dir.clone(),
-                    last_persisted_at_ms: None,
-                    last_retention_pruned_at_ms: None,
-                },
-            ))),
-            path: Arc::new(path),
-            config_dir: Arc::new(config_dir),
-            recovery: Arc::new(Mutex::new(())),
-        }
+        let state = ActivityTrackerState {
+            tracker,
+            last_persist_attempt_ms: None,
+            last_retention_pruned_at_ms: None,
+            persist_pending: false,
+            prune_pending: false,
+        };
+        Self::from_state(path, config_dir, ActivityStorageState::Available(state))
     }
 
-    pub(crate) fn observe(&self, now_ms: u64, idle_seconds: Option<u64>) {
+    #[cfg(test)]
+    fn observe(&self, now_ms: u64, idle_seconds: Option<u64>) {
+        self.observe_sample(now_ms, idle_seconds, false);
+        let (sent, done) = std::sync::mpsc::channel();
+        assert!(self
+            .writer
+            .get()
+            .unwrap()
+            .send(ActivityWrite::Barrier(sent)));
+        done.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+
+    pub(crate) fn observe_sample(&self, now_ms: u64, idle_seconds: Option<u64>, gap: bool) {
         let Ok(mut storage) = self.inner.lock() else {
             return;
         };
@@ -620,54 +621,39 @@ impl ActivityTrackerHandle {
             return;
         };
         let previous_kind = state.tracker.last_kind;
+        if gap {
+            state.tracker.last_kind = None;
+        }
         state.tracker.observe(now_ms, idle_seconds);
         let kind_changed = state.tracker.last_kind != previous_kind;
 
-        let due = match state.last_persisted_at_ms {
-            None => true,
-            Some(previous) => now_ms.saturating_sub(previous) >= PERSIST_MIN_INTERVAL_MS,
+        let elapsed = |previous| {
+            now_ms < previous || now_ms.saturating_sub(previous) >= PERSIST_MIN_INTERVAL_MS
         };
-        let retention_due = match state.last_retention_pruned_at_ms {
-            None => true,
-            Some(previous) => {
-                now_ms < previous || now_ms.saturating_sub(previous) >= PERSIST_MIN_INTERVAL_MS
-            }
-        };
+        let due = state.last_persist_attempt_ms.is_none_or(elapsed);
+        let retention_due = state.last_retention_pruned_at_ms.is_none_or(elapsed);
 
-        // Flush before prune: a segment leaves the hot set only once it is
-        // safely archived. A write failure leaves it hot for a later retry;
-        // nothing is lost, and this never blocks or mutates the timer. Only
-        // attempt the archive when the persist throttle below would already
-        // do work (a kind change or the throttle interval elapsing): under a
-        // persistent archive failure (full disk, blocked chunk path), the
-        // same segments would otherwise be retried, and rewritten in full,
-        // on every observation, which is exactly the unbounded hot-set
-        // growth this design exists to prevent. Segments simply wait for the
-        // next throttled attempt; nothing already archived is re-attempted,
-        // and nothing hot is ever lost.
-        let archivable = state.tracker.archivable_segments(now_ms);
-        if !archivable.is_empty() && (kind_changed || due) {
-            match archive_segments(&state.config_dir, &archivable) {
-                Ok(()) => state.tracker.drop_archived(now_ms),
-                Err(error) => {
-                    eprintln!("could not archive activity history: {error}; will retry");
-                }
-            }
+        // Coalesce pending work. The writer takes the newest snapshot, never a queue of copies.
+        let queued = state.persist_pending || state.prune_pending;
+        if kind_changed || due {
+            state.last_persist_attempt_ms = Some(now_ms);
+            state.persist_pending = true;
         }
-
         if retention_due {
-            prune_expired_archives(&state.config_dir, now_ms);
             state.last_retention_pruned_at_ms = Some(now_ms);
+            state.prune_pending = true;
         }
-
-        if !kind_changed && !due {
-            return;
+        if !queued
+            && (state.persist_pending || state.prune_pending)
+            && !self
+                .writer
+                .get()
+                .is_some_and(|writer| writer.send(ActivityWrite::Flush))
+        {
+            state.persist_pending = false;
+            state.prune_pending = false;
+            eprintln!("could not queue activity history for persistence");
         }
-        if let Err(error) = persist_history(&state.path, &state.tracker.to_persisted()) {
-            eprintln!("could not persist activity history: {error}");
-            return;
-        }
-        state.last_persisted_at_ms = Some(now_ms);
     }
 
     pub(crate) fn snapshot(&self, now_ms: u64) -> LocalSnapshot<ActivitySummary> {
@@ -689,23 +675,6 @@ impl ActivityTrackerHandle {
         self.snapshot(now_ms)
             .data
             .expect("test tracker should be available")
-    }
-
-    pub(crate) fn presentation_context(&self, now_ms: u64) -> ActivityPresentationContext {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|storage| match &*storage {
-                ActivityStorageState::Available(state) => {
-                    Some(state.tracker.presentation_context(now_ms))
-                }
-                ActivityStorageState::Unavailable(_) => None,
-            })
-            .unwrap_or(ActivityPresentationContext {
-                history_available: false,
-                continuous_active_seconds: 0,
-                recent_afk_seconds: 0,
-            })
     }
 
     pub(crate) fn diagnostics(&self) -> StorageDiagnostic {
@@ -768,7 +737,7 @@ impl ActivityTrackerHandle {
             )));
             "a new activity history could not be started".to_owned()
         })?;
-        let candidate = new_activity_state(&self.path, &self.config_dir, Vec::new(), now_ms);
+        let candidate = new_activity_state(Vec::new(), now_ms);
         let unchanged = match canonical_bytes_unchanged(&self.path, &contents) {
             Ok(unchanged) => unchanged,
             Err(error) => {
@@ -789,22 +758,25 @@ impl ActivityTrackerHandle {
                     .to_owned(),
             );
         }
-        let mut storage = self.inner.lock().map_err(|_| {
-            let _ = fs::remove_file(&temp_path);
-            "activity history recovery is unavailable".to_owned()
-        })?;
         if let Err(error) = replace_file_atomically(&temp_path, &self.path) {
             let _ = fs::remove_file(&temp_path);
             return Err(format!(
                 "a new activity history could not be started: {error}"
             ));
         }
+        let mut storage = self
+            .inner
+            .lock()
+            .map_err(|_| "activity history recovery is unavailable".to_owned())?;
         *storage = ActivityStorageState::Available(candidate);
         Ok(StorageLoadHealth::available())
     }
 
     fn retry_load_locked(&self, now_ms: u64) -> StorageLoadHealth {
-        match load_activity_state(&self.path, &self.config_dir, now_ms) {
+        match self
+            .start_writer()
+            .and_then(|()| load_activity_state(&self.path, &self.config_dir, now_ms))
+        {
             Ok(candidate) => {
                 if let Ok(mut storage) = self.inner.lock() {
                     *storage = ActivityStorageState::Available(candidate);
@@ -897,23 +869,16 @@ impl ActivityTrackerHandle {
     /// Every segment overlapping `[start_ms, end_ms)`, merged from the hot
     /// set and the archive.
     ///
-    /// A segment is archived, then dropped from the hot set, under the same
-    /// lock (see `observe`), so within one `observe` call it is never in
-    /// both places at once. But this method takes its own snapshot of the
-    /// hot set and only afterwards reads the archive from disk; a concurrent
-    /// `observe` can archive-and-drop a segment in between those two steps,
-    /// so the snapshot and archive read can both contain it. Sorting and
-    /// deduping by exact value handles that race without heuristics.
+    /// The worker may archive a segment between the hot snapshot and the
+    /// disk read. Deduplicate exact matches so it is counted only once.
     fn segments_in_range(&self, start_ms: u64, end_ms: u64) -> Result<Vec<Segment>, String> {
-        let (hot, config_dir) = {
+        let hot = {
             let storage = self
                 .inner
                 .lock()
                 .map_err(|_| "activity history is unavailable".to_owned())?;
             match &*storage {
-                ActivityStorageState::Available(state) => {
-                    (state.tracker.segments.clone(), state.config_dir.clone())
-                }
+                ActivityStorageState::Available(state) => state.tracker.segments.clone(),
                 ActivityStorageState::Unavailable(_) => {
                     return Err("activity history is unavailable".into());
                 }
@@ -924,7 +889,7 @@ impl ActivityTrackerHandle {
             .into_iter()
             .filter(|segment| segment.end_ms > start_ms && segment.start_ms < end_ms)
             .collect();
-        combined.extend(read_range(&config_dir, start_ms, end_ms));
+        combined.extend(read_range(&self.config_dir, start_ms, end_ms));
         combined.sort_by_key(|segment| (segment.start_ms, segment.end_ms, segment.kind as u8));
         combined.dedup();
         Ok(combined)
@@ -941,20 +906,15 @@ impl ActivityStorageState {
     }
 }
 
-fn new_activity_state(
-    path: &Path,
-    config_dir: &Path,
-    segments: Vec<Segment>,
-    now_ms: u64,
-) -> ActivityTrackerState {
+fn new_activity_state(segments: Vec<Segment>, now_ms: u64) -> ActivityTrackerState {
     let mut tracker = ActivityTracker::default();
     tracker.restore_segments(segments, now_ms);
     ActivityTrackerState {
         tracker,
-        path: path.to_path_buf(),
-        config_dir: config_dir.to_path_buf(),
-        last_persisted_at_ms: None,
+        last_persist_attempt_ms: None,
         last_retention_pruned_at_ms: Some(now_ms),
+        persist_pending: false,
+        prune_pending: false,
     }
 }
 
@@ -965,7 +925,49 @@ fn load_activity_state(
 ) -> Result<ActivityTrackerState, LoadFailure> {
     let segments = load_history(path, now_ms, ACTIVITY_WINDOW_SECONDS)?;
     prune_expired_archives(config_dir, now_ms);
-    Ok(new_activity_state(path, config_dir, segments, now_ms))
+    Ok(new_activity_state(segments, now_ms))
+}
+
+fn flush_history(inner: &Mutex<ActivityStorageState>, path: &Path, config_dir: &Path) {
+    let (now_ms, persist, prune, expired) = {
+        let Ok(mut storage) = inner.lock() else {
+            return;
+        };
+        let ActivityStorageState::Available(state) = &mut *storage else {
+            return;
+        };
+        let Some(now_ms) = state.tracker.last_sample_ms else {
+            return;
+        };
+        let persist = std::mem::take(&mut state.persist_pending);
+        let prune = std::mem::take(&mut state.prune_pending);
+        let expired = if persist {
+            state.tracker.archivable_segments(now_ms)
+        } else {
+            Vec::new()
+        };
+        (now_ms, persist, prune, expired)
+    };
+
+    let archived = archive_confirmed(config_dir, expired);
+    if prune {
+        prune_expired_archives(config_dir, now_ms);
+    }
+    if persist {
+        let history = {
+            let Ok(mut storage) = inner.lock() else {
+                return;
+            };
+            let ActivityStorageState::Available(state) = &mut *storage else {
+                return;
+            };
+            state.tracker.drop_archived(&archived);
+            state.tracker.to_persisted()
+        };
+        if let Err(error) = persist_history(path, &history) {
+            eprintln!("could not persist activity history: {error}");
+        }
+    }
 }
 
 fn prune_expired_archives(config_dir: &Path, now_ms: u64) {
@@ -1007,17 +1009,17 @@ fn segments_from_persisted(
     Ok(segments)
 }
 
-/// Archive-before-drop for segments loaded from the hot file, mirroring the
-/// live prune contract in `ActivityTrackerHandle::observe` exactly: a
-/// segment fully aged out of the window (`end_ms <= cutoff`) is archived
-/// before it leaves the returned set. If the archive write fails, it stays
-/// in the returned set instead of being discarded — a later live prune will
-/// retry it, so a failed write here never destroys data. A segment
-/// straddling the cutoff is always returned whole, never truncated.
-///
-/// This closes the one path the live prune can never cover: the app closed
-/// for longer than the window and reopened, so the aged-out segments never
-/// reach memory for a live prune to archive at all.
+/// Only exact segments committed to disk may leave the hot set.
+fn archive_confirmed(config_dir: &Path, segments: Vec<Segment>) -> HashSet<Segment> {
+    let failed = archive_segments(config_dir, &segments)
+        .err()
+        .unwrap_or_default();
+    segments
+        .into_iter()
+        .filter(|segment| !failed.contains(&chunk_key(segment.start_ms)))
+        .collect()
+}
+
 fn archive_before_drop(
     path: &Path,
     segments: Vec<Segment>,
@@ -1026,26 +1028,16 @@ fn archive_before_drop(
 ) -> Vec<Segment> {
     let window_ms = window_seconds.saturating_mul(MILLIS_PER_SECOND);
     let cutoff = now_ms.saturating_sub(window_ms);
-    let (archivable, mut retained): (Vec<Segment>, Vec<Segment>) = segments
-        .into_iter()
-        .partition(|segment| segment.end_ms <= cutoff);
-
-    if archivable.is_empty() {
-        return retained;
-    }
-
+    let mut segments = segments;
+    let expired = segments
+        .iter()
+        .copied()
+        .filter(|segment| segment.end_ms <= cutoff)
+        .collect();
     let config_dir = path.parent().unwrap_or_else(|| Path::new(""));
-    match archive_segments(config_dir, &archivable) {
-        Ok(()) => retained,
-        Err(error) => {
-            eprintln!(
-                "could not archive aged-out activity history on load: {error}; keeping it hot for a later retry"
-            );
-            retained.extend(archivable);
-            retained.sort_by_key(|segment| segment.start_ms);
-            retained
-        }
-    }
+    let archived = archive_confirmed(config_dir, expired);
+    segments.retain(|segment| !archived.contains(segment));
+    segments
 }
 
 fn history_from_bytes(contents: &[u8], now_ms: u64) -> Result<Vec<Segment>, LoadFailure> {
@@ -1442,13 +1434,9 @@ mod tests {
         persist_history(&path, &original_history).expect("seed history");
         let original = fs::read(&path).expect("read seeded history");
 
-        // Parent path is a file, so create_dir_all / temp create must fail and
-        // must not rewrite the good history at `path`.
-        let blocker = dir.path.join("not-a-directory");
-        fs::write(&blocker, b"x").expect("blocker file");
-        let nested = blocker.join(HISTORY_FILE_NAME);
+        crate::storage_recovery::inject_replacement_failure(path.clone());
         let result = persist_history(
-            &nested,
+            &path,
             &PersistedActivityHistory {
                 version: HISTORY_SCHEMA_VERSION,
                 segments: vec![PersistedSegment {
@@ -1458,15 +1446,10 @@ mod tests {
                 }],
             },
         );
-        assert!(result.is_err(), "persist under a file parent must fail");
+        assert!(result.is_err());
         assert_eq!(fs::read(&path).expect("previous history remains"), original);
 
-        // Observe still advances in memory when disk writes fail.
-        let handle = ActivityTrackerHandle::new_with_path(tracker(), nested);
-        handle.observe(t0, Some(0));
-        handle.observe(t0 + 90_000, Some(0));
-        assert!(handle.summary(t0 + 90_000).active_seconds >= 90);
-        assert_eq!(fs::read(&path).expect("unrelated history intact"), original);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
     }
 
     #[test]
@@ -1540,14 +1523,8 @@ mod tests {
             crate::storage_recovery::StorageRecovery::RetryOrStartNew
         );
         assert!(handle.range(&[1, 2]).is_err());
-        assert_eq!(
-            handle.presentation_context(1_700_000_000_000),
-            ActivityPresentationContext {
-                history_available: false,
-                continuous_active_seconds: 0,
-                recent_afk_seconds: 0,
-            }
-        );
+        handle.shutdown();
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]
@@ -1888,6 +1865,45 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_archive_chunk_does_not_keep_healthy_chunks_hot() {
+        for on_load in [true, false] {
+            let dir = TestDirectory::new();
+            let start = 680 * ARCHIVE_BLOCK_MS;
+            let later = start + ARCHIVE_BLOCK_MS;
+            let now = later + 2 * 86_400_000;
+            let blocked =
+                activity_archive::chunk_path(&dir.path, activity_archive::chunk_key(start));
+            fs::write(&blocked, b"{invalid").unwrap();
+            let segment = |start_ms| Segment {
+                kind: ActivityKind::Active,
+                start_ms,
+                end_ms: start_ms + 60_000,
+            };
+            let mut seed = tracker();
+            seed.restore_segments(vec![segment(start), segment(later)], now);
+            let path = dir.path.join(HISTORY_FILE_NAME);
+            let handle = if on_load {
+                persist_history(&path, &seed.to_persisted()).unwrap();
+                ActivityTrackerHandle::load_at(&dir.path, now).unwrap()
+            } else {
+                let handle = ActivityTrackerHandle::new_with_path(seed, path);
+                handle.observe(now, None);
+                handle
+            };
+            assert_eq!(fs::read(blocked).unwrap(), b"{invalid");
+            assert_eq!(
+                activity_archive::read_range(&dir.path, start, now),
+                [segment(later)]
+            );
+            let state = handle.inner.lock().unwrap();
+            assert_eq!(
+                state.as_available().unwrap().tracker.segments,
+                [segment(start)]
+            );
+        }
+    }
+
+    #[test]
     fn load_keeps_segments_hot_when_archive_write_fails() {
         let dir = TestDirectory::new();
         let path = dir.path.join(HISTORY_FILE_NAME);
@@ -1952,13 +1968,50 @@ mod tests {
     }
 
     #[test]
-    fn reverse_wall_clock_drops_live_history() {
-        let mut tracker = tracker();
+    fn reverse_wall_clock_trims_only_the_future_and_restarts_continuity() {
+        let dir = TestDirectory::new();
         let t0 = 1_700_000_000_000_u64;
-        tracker.observe(t0 + 60_000, Some(0));
-        tracker.observe(t0 + 120_000, Some(0));
-        tracker.observe(t0, Some(0));
-        assert!(tracker.summary(t0).active_seconds < 60);
+        let handle = ActivityTrackerHandle::initialize_at(&dir.path, t0);
+        handle.observe(t0, Some(0));
+        handle.observe(t0 + 3_600_000, Some(0));
+        let corrected = t0 + 3_599_000;
+        handle.observe(corrected, Some(0));
+        let reopened = ActivityTrackerHandle::load_at(&dir.path, corrected).unwrap();
+        assert_eq!(reopened.summary(corrected).active_seconds, 3_599);
+
+        let later = corrected + 31_000;
+        handle.observe(later, Some(0));
+        let summary = ActivityTrackerHandle::load_at(&dir.path, later)
+            .unwrap()
+            .summary(later);
+        assert_eq!(summary.active_seconds, 3_630);
+        assert_eq!(summary.longest_active_seconds, 3_599);
+
+        handle.observe(t0 - 1, Some(0));
+        assert_eq!(handle.summary(later).active_seconds, 0);
+    }
+
+    #[test]
+    fn reverse_wall_clock_keeps_pending_archive_retries() {
+        let dir = TestDirectory::new();
+        let start = 1_700_000_000_000;
+        let now = start + 32 * 86_400_000;
+        let chunk = activity_archive::chunk_path(&dir.path, activity_archive::chunk_key(start));
+        fs::create_dir(&chunk).unwrap();
+        let handle = ActivityTrackerHandle::initialize_at(&dir.path, start);
+        handle.observe(start, Some(0));
+        handle.observe(start + 60_000, Some(0));
+        handle.observe(start + 60_001, None);
+        handle.observe(now, Some(0));
+        handle.observe(now - 1_000, Some(0));
+        fs::remove_dir(&chunk).unwrap();
+        let later = now + PERSIST_MIN_INTERVAL_MS;
+        handle.observe(later, Some(0));
+        let reopened = ActivityTrackerHandle::load_at(&dir.path, later).unwrap();
+        assert_eq!(
+            reopened.range(&[start, start + 60_000]).unwrap()[0].active_ms,
+            60_000
+        );
     }
 
     #[test]
@@ -2054,6 +2107,64 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_flushes_the_newest_observation_queued_behind_a_slow_write() {
+        let dir = TestDirectory::new();
+        let start = 1_700_000_000_000;
+        let handle = ActivityTrackerHandle::initialize_at(&dir.path, start);
+        let scheduler = handle.clone();
+        let (started, release) =
+            crate::storage_recovery::install_replacement_barrier(dir.path.join(HISTORY_FILE_NAME));
+        scheduler.observe_sample(start, Some(0), false);
+        started
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        scheduler.observe_sample(start + 30_000, Some(0), false);
+        scheduler.observe_sample(start + 60_000, Some(400), false);
+        let end = start + 90_000;
+        scheduler.observe_sample(end, Some(400), false);
+        release.send(()).unwrap();
+        handle.shutdown();
+        let reopened = ActivityTrackerHandle::load_at(&dir.path, end)
+            .unwrap()
+            .summary(end);
+        assert_eq!((reopened.active_seconds, reopened.afk_seconds), (60, 30));
+    }
+
+    #[test]
+    fn quit_preserves_activity_since_the_last_periodic_write() {
+        let dir = TestDirectory::new();
+        let start = 1_700_000_000_000;
+        let handle = ActivityTrackerHandle::initialize_at(&dir.path, start);
+        handle.observe(start, Some(0));
+        let end = start + 12_000;
+        handle.observe(end, Some(0));
+        handle.shutdown();
+
+        let reopened = ActivityTrackerHandle::load_at(&dir.path, end).unwrap();
+        assert_eq!(reopened.summary(end).active_seconds, 12);
+    }
+
+    #[test]
+    fn failed_persistence_waits_for_the_next_interval_before_retrying() {
+        let dir = TestDirectory::new();
+        let path = dir.path.join(HISTORY_FILE_NAME);
+        let start = 1_700_000_000_000;
+        let handle = ActivityTrackerHandle::initialize_at(&dir.path, start);
+        handle.observe(start, Some(0));
+        let original = fs::read(&path).unwrap();
+        crate::storage_recovery::inject_replacement_failure(path.clone());
+        let failure = start + PERSIST_MIN_INTERVAL_MS;
+        handle.observe(failure, Some(0));
+        handle.observe(failure + 250, Some(0));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(handle.summary(failure + 250).active_seconds, 30);
+        let retry = failure + PERSIST_MIN_INTERVAL_MS;
+        handle.observe(retry, Some(0));
+        let reloaded = ActivityTrackerHandle::load_at(&dir.path, retry).unwrap();
+        assert_eq!(reloaded.summary(retry).active_seconds, 60);
+    }
+
+    #[test]
     fn archive_attempt_respects_the_persist_throttle() {
         let dir = TestDirectory::new();
         let t0 = 1_700_000_000_000_u64;
@@ -2078,7 +2189,7 @@ mod tests {
 
         let handle = ActivityTrackerHandle::new_with_path(seeded, dir.path.join(HISTORY_FILE_NAME));
 
-        // First observation: `last_persisted_at_ms` is still `None`, so this
+        // First observation: `last_persist_attempt_ms` is still `None`, so this
         // call is due regardless of `kind_changed`. `closed_segment` has not
         // aged out of the 1-second window yet, so nothing is archivable here
         // — this call only establishes the persisted-at baseline.
@@ -2131,7 +2242,9 @@ mod tests {
             tracker.archivable_segments(now).is_empty(),
             "a straddling segment must not be treated as archivable"
         );
-        tracker.drop_archived(now);
+        let dir = TestDirectory::new();
+        let archived = archive_confirmed(&dir.path, tracker.archivable_segments(now));
+        tracker.drop_archived(&archived);
         assert_eq!(
             tracker.segments,
             vec![straddler],
@@ -2517,60 +2630,5 @@ mod tests {
                 range_bucket.afk_ms
             );
         }
-    }
-
-    #[test]
-    fn presentation_context_does_not_bridge_unobserved_activity() {
-        let mut tracker = tracker();
-        let t0 = 1_700_000_000_000_u64;
-        tracker.observe(t0, Some(0));
-        tracker.observe(t0 + 60_000, Some(0));
-        tracker.observe(t0 + 120_000, None);
-        assert_eq!(
-            tracker
-                .presentation_context(t0 + 180_000)
-                .continuous_active_seconds,
-            0
-        );
-        tracker.last_kind = None; // Restored history has no live observation.
-        assert_eq!(
-            tracker
-                .presentation_context(t0 + 180_000)
-                .continuous_active_seconds,
-            0
-        );
-        tracker.observe(t0 + 180_000, Some(0));
-        assert_eq!(
-            tracker
-                .presentation_context(t0 + 180_000)
-                .continuous_active_seconds,
-            0
-        );
-    }
-
-    #[test]
-    fn presentation_context_reports_continuous_active_and_recent_afk() {
-        let mut tracker = tracker();
-        let t0 = 1_700_000_000_000_u64;
-        // 30 minutes active.
-        tracker.observe(t0, Some(0));
-        tracker.observe(t0 + 30 * 60_000, Some(0));
-        let active_ctx = tracker.presentation_context(t0 + 30 * 60_000);
-        assert!(active_ctx.history_available);
-        assert!(active_ctx.continuous_active_seconds >= 30 * 60);
-        assert_eq!(active_ctx.recent_afk_seconds, 0);
-
-        // Switch to AFK for 6 minutes.
-        tracker.observe(t0 + 30 * 60_000 + 1_000, Some(400));
-        tracker.observe(t0 + 36 * 60_000, Some(400));
-        let afk_ctx = tracker.presentation_context(t0 + 36 * 60_000);
-        assert_eq!(afk_ctx.continuous_active_seconds, 0);
-        assert!(afk_ctx.recent_afk_seconds >= 5 * 60);
-
-        // Return to active; AFK still recent within grace.
-        tracker.observe(t0 + 36 * 60_000 + 30_000, Some(0));
-        let grace_ctx = tracker.presentation_context(t0 + 36 * 60_000 + 30_000);
-        assert!(grace_ctx.continuous_active_seconds < 60);
-        assert!(grace_ctx.recent_afk_seconds >= 5 * 60);
     }
 }

@@ -1,3 +1,4 @@
+// src/lib/history.test.ts
 import { describe, expect, test } from "bun:test";
 import {
   historyActivationUsesKeyboard,
@@ -6,6 +7,7 @@ import {
   historyDateKeyAfterRefresh,
   historyDayIsEmpty,
   historyEscapeAction,
+  historyHasHourlyActivity,
   historyHourDetailLabel,
   initialHistoryDateKey,
   moveHistoryGridFocus,
@@ -22,16 +24,32 @@ function runInTimezone<Result>(timezone: string, script: string): Result {
     ],
     cwd: import.meta.dir,
     env: { ...process.env, TZ: timezone },
+    timeout: 2_000,
     stdout: "pipe",
     stderr: "pipe"
   });
   if (result.exitCode !== 0) {
-    throw new Error(new TextDecoder().decode(result.stderr));
+    throw new Error(new TextDecoder().decode(result.stderr) || `History probe stopped in ${timezone}`);
   }
   return JSON.parse(new TextDecoder().decode(result.stdout)) as Result;
 }
 
 describe("history paging and calendar boundaries", () => {
+  test("shares label formatters across all 90 days", () => {
+    const count = runInTimezone<number>("UTC", `
+let count = 0;
+Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
+  construct(target, args) {
+    count++;
+    return Reflect.construct(target, args);
+  }
+});
+mod.buildHistoryCalendarRequest(Date.parse("2026-11-01T12:00:00Z"), 4);
+console.log(JSON.stringify(count));
+`);
+    expect(count).toBeLessThanOrEqual(2);
+  });
+
   test("builds the current 30-day page plus two prior full pages", () => {
     const pages = runInTimezone<
       Array<{
@@ -159,6 +177,23 @@ console.log(JSON.stringify({
 
     expect(hours.springHours).toBe(23);
     expect(hours.fallHours).toBe(25);
+  });
+
+  test("walks all 26 hours of a two-hour rollback without reversing a boundary", () => {
+    const counts = runInTimezone<{ lengths: number[]; hourCounts: number[] }>(
+      "Antarctica/Troll",
+      `
+const calendar = mod.buildHistoryCalendarRequest(Date.parse("2026-11-01T12:00:00Z"), 0);
+const request = mod.buildHistoryDayDetailRequest(calendar, "2026-10-25");
+const boundaries = request.hourBoundariesMs;
+console.log(JSON.stringify({
+  lengths: boundaries.slice(1).map((end, i) => end - boundaries[i]),
+  hourCounts: request.days[0].hourSlots.map((slot) => slot.bucketIndexes.length)
+}));
+`
+    );
+    expect(counts.lengths).toEqual(Array(26).fill(3_600_000));
+    expect(counts.hourCounts).toEqual([1, 2, 2, ...Array(21).fill(1)]);
   });
 
   test("keeps 24 wall-clock slots while DST changes the real hour count", () => {
@@ -615,6 +650,13 @@ describe("history activity calendar", () => {
     expect(historyActivityLevel({ activeMs: 5 * 60 * 60_000, afkMs: 0 })).toBe(4);
   });
 
+  test("distinguishes hourly presence from blank daily totals", () => {
+    expect(historyHasHourlyActivity([{ activeMs: 0, afkMs: 0 }])).toBe(false);
+    expect(historyHasHourlyActivity([{ activeMs: 0, afkMs: 1_000 }])).toBe(true);
+    expect(historyHasHourlyActivity([{ activeMs: 1_000, afkMs: 0 }])).toBe(true);
+    expect(historyHasHourlyActivity([{ activeMs: Infinity, afkMs: -1 }])).toBe(false);
+  });
+
   test("treats a day as empty only when presence and break outcomes are both absent", () => {
     expect(
       historyDayIsEmpty({
@@ -798,12 +840,11 @@ const request = mod.buildHistoryCalendarRequest(
   4
 );
 console.log(JSON.stringify([
-  mod.historyCalendarNeedsRefresh(false, false, request, Date.parse("2026-08-17T10:00:00Z")),
-  mod.historyCalendarNeedsRefresh(true, false, request, Date.parse("2026-08-17T10:00:00Z")),
-  mod.historyCalendarNeedsRefresh(true, true, request, Date.parse("2026-08-18T03:59:59Z")),
-  mod.historyCalendarNeedsRefresh(true, true, request, Date.parse("2026-08-18T04:00:00Z")),
+  mod.historyCalendarNeedsRefresh(false, null, Date.parse("2026-08-17T10:00:00Z")),
+  mod.historyCalendarNeedsRefresh(true, null, Date.parse("2026-08-17T10:00:00Z")),
+  mod.historyCalendarNeedsRefresh(true, request, Date.parse("2026-08-18T03:59:59Z")),
+  mod.historyCalendarNeedsRefresh(true, request, Date.parse("2026-08-18T04:00:00Z")),
   mod.historyCalendarNeedsRefresh(
-    true,
     true,
     request,
     Date.parse("2026-08-17T10:00:00Z"),
@@ -814,6 +855,17 @@ console.log(JSON.stringify([
     );
 
     expect(result).toEqual([false, true, false, true, true]);
+  });
+
+  test("refreshes after a day opened exactly at the cutoff and after a clock reversal", () => {
+    const refresh = runInTimezone<boolean[]>("UTC", `
+const at = Date.parse("2026-08-17T04:00:00Z");
+const request = mod.buildHistoryCalendarRequest(at, 4);
+console.log(JSON.stringify([at, at + 1, at - 1].map((now) =>
+  mod.historyCalendarNeedsRefresh(true, request, now)
+)));
+`);
+    expect(refresh).toEqual([false, true, true]);
   });
 
   test("describes exact hourly activity durations", () => {

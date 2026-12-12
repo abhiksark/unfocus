@@ -1,25 +1,20 @@
+// src/lib/today-activity.test.ts
 import { describe, expect, test } from "bun:test";
 import {
   activityFootnote,
   activityStatusCaption,
   currentKindLabel,
-  deepBlockCaption,
   developerActivityRefreshPresentation,
   formatActivityDuration,
   isActivityWindowEmpty,
   isActivityWindowStarting,
-  stripActiveHeight,
-  stripAfkHeight,
-  stripAriaLabel,
   stripAxisTicks,
-  stripEndpointLabel,
   todayErrorCaption,
   todayLoadingCaption,
   todayStaleCaption,
   type TodayActivity
 } from "./today-activity";
 import {
-  refreshDisplayAsOfMs,
   refreshFailed,
   refreshSucceeded,
   refreshUnavailable,
@@ -117,12 +112,6 @@ describe("today activity presentation", () => {
     });
   });
 
-  test("describes deep blocks without repeating the count", () => {
-    expect(deepBlockCaption(0, 25 * 60)).toBe("None yet · ≥25m continuous");
-    expect(deepBlockCaption(1, 25 * 60)).toBe("≥25m continuous");
-    expect(deepBlockCaption(3, 25 * 60)).toBe("≥25m continuous");
-  });
-
   test("keeps the privacy footnote observational", () => {
     expect(activityFootnote(5 * 60)).toContain("nothing is keylogged");
     expect(activityFootnote(5 * 60)).toContain("5m");
@@ -172,47 +161,6 @@ describe("today activity presentation", () => {
     expect(
       isActivityWindowStarting(sample({ activeSeconds: Number.NaN, afkSeconds: 0 }))
     ).toBe(false);
-  });
-
-  test("builds a calm strip aria label and marks retained data as last known", () => {
-    expect(stripAriaLabel(sample())).toBe(
-      "Last 24 hours: 1 mostly-active and 1 mostly-away half-hour blocks"
-    );
-    expect(stripAriaLabel(sample(), "stale")).toBe(
-      "Last 24 hours, last known: 1 mostly-active and 1 mostly-away half-hour blocks"
-    );
-    expect(stripAriaLabel(sample({ strip: [] }))).toBe(
-      "Last 24 hours: no activity samples yet"
-    );
-    expect(stripEndpointLabel("fresh")).toBe("now");
-    expect(stripEndpointLabel("stale")).toBe("last known");
-  });
-
-  test("anchors stale strip ticks to capture time and moves again after fresh success", () => {
-    const capturedAt = new Date(2026, 0, 2, 12, 37).getTime();
-    const stale = refreshFailed(refreshSucceeded(sample(), capturedAt), "IPC failed");
-    const first = stripAxisTicks(
-      24 * 60 * 60,
-      refreshDisplayAsOfMs(stale, capturedAt + 2_000),
-      9
-    );
-    const repeated = stripAxisTicks(
-      24 * 60 * 60,
-      refreshDisplayAsOfMs(stale, capturedAt + 60_000),
-      9
-    );
-    const freshAt = capturedAt + 120_000;
-    const fresh = refreshSucceeded(sample(), freshAt);
-
-    expect(repeated).toEqual(first);
-    expect(refreshDisplayAsOfMs(stale, capturedAt + 60_000)).toBe(capturedAt);
-    expect(refreshDisplayAsOfMs(fresh, freshAt)).toBe(freshAt);
-  });
-
-  test("clamps strip bar heights", () => {
-    expect(stripActiveHeight({ activeRatio: 1.4, afkRatio: 0 })).toBe(1);
-    expect(stripAfkHeight({ activeRatio: 0, afkRatio: -0.2 })).toBe(0);
-    expect(stripActiveHeight({ activeRatio: 0.5, afkRatio: 0.5 })).toBe(0.5);
   });
 });
 
@@ -273,6 +221,22 @@ describe("stripAxisTicks", () => {
     expect(first.positionPercent).toBeLessThan(2);
     expect(first.showLabel).toBe(false);
     expect(ticks).toContain(first);
+  });
+
+  test("keeps the day marker on the hour after a half-hour clock change", () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = "Australia/Lord_Howe";
+    try {
+      const noon = new Date(2026, 9, 4, 12).getTime();
+      const ticks = stripAxisTicks(DAY_SECONDS, noon, 4);
+      expect(ticks.find((tick) => tick.isDayStart)?.timestampMs).toBe(
+        new Date(2026, 9, 4, 4).getTime()
+      );
+      expect(ticks.every((tick) => new Date(tick.timestampMs).getMinutes() === 0)).toBe(true);
+    } finally {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    }
   });
 
   test("walks local wall-clock hours across daylight-saving transitions", () => {

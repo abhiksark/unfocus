@@ -1,3 +1,4 @@
+// src-tauri/src/overlay/windows.rs
 #[cfg(target_os = "macos")]
 use super::labels::MAX_OVERLAY_MONITORS;
 #[cfg(target_os = "macos")]
@@ -26,13 +27,10 @@ const MONITOR_ENUMERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const OVERLAY_WINDOW_READY_TIMEOUT: Duration = Duration::from_secs(5);
 static OVERLAY_SCENE_READINESS: LazyLock<OverlaySceneReadiness> =
     LazyLock::new(OverlaySceneReadiness::default);
-#[cfg(target_os = "macos")]
 const OVERLAY_CLEANUP_ATTEMPTS: usize = 2;
-#[cfg(target_os = "macos")]
 const OVERLAY_ABSENCE_POLL_ATTEMPTS: usize = 25;
 #[cfg(target_os = "macos")]
 const APPKIT_OPERATION_TIMEOUT_MILLIS: u64 = 5_000;
-#[cfg(target_os = "macos")]
 const OVERLAY_ABSENCE_POLL_INTERVAL_MILLIS: u64 = 10;
 #[cfg(target_os = "macos")]
 pub(super) const MACOS_CONFIRMED_CLOSE_BUDGET_MILLIS: u64 = OVERLAY_CLEANUP_ATTEMPTS as u64
@@ -45,7 +43,6 @@ pub(super) const MACOS_INTENTIONAL_CLOSE_SUPPRESSION: Duration = Duration::from_
 #[cfg(target_os = "macos")]
 pub(super) const APPKIT_OPERATION_TIMEOUT: Duration =
     Duration::from_millis(APPKIT_OPERATION_TIMEOUT_MILLIS);
-#[cfg(target_os = "macos")]
 const OVERLAY_ABSENCE_POLL_INTERVAL: Duration =
     Duration::from_millis(OVERLAY_ABSENCE_POLL_INTERVAL_MILLIS);
 
@@ -188,7 +185,6 @@ where
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn retry_overlay_cleanup<Close, Exists, Wait>(
     close_attempts: usize,
     absence_poll_attempts: usize,
@@ -302,20 +298,13 @@ pub(super) fn close_overlay_windows_confirmed(
     prefix: Option<&str>,
     reason: &str,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        retry_overlay_cleanup(
-            OVERLAY_CLEANUP_ATTEMPTS,
-            OVERLAY_ABSENCE_POLL_ATTEMPTS,
-            || close_overlay_windows(app, close_origins, prefix, reason),
-            || overlay_run_exists(app, prefix.unwrap_or("overlay-")),
-            || std::thread::sleep(OVERLAY_ABSENCE_POLL_INTERVAL),
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        close_overlay_windows(app, close_origins, prefix, reason)
-    }
+    retry_overlay_cleanup(
+        OVERLAY_CLEANUP_ATTEMPTS,
+        OVERLAY_ABSENCE_POLL_ATTEMPTS,
+        || close_overlay_windows(app, close_origins, prefix, reason),
+        || overlay_run_exists(app, prefix.unwrap_or("overlay-")),
+        || std::thread::sleep(OVERLAY_ABSENCE_POLL_INTERVAL),
+    )
 }
 
 pub(super) fn emit_overlay_event<T: Clone + Serialize>(
@@ -346,11 +335,16 @@ pub(super) fn overlay_run_exists(app: &AppHandle, prefix: &str) -> bool {
         .any(|label| label.starts_with(prefix))
 }
 
+pub(crate) struct OverlayStart {
+    pub(crate) window_count: usize,
+    pub(crate) visible_at: Instant,
+}
+
 pub(crate) fn show_overlay(
     app: &AppHandle,
     controller: &OverlayController,
     duration_seconds: u64,
-) -> Result<usize, String> {
+) -> Result<OverlayStart, String> {
     start_overlay(app, controller, duration_seconds, true)
 }
 
@@ -358,7 +352,7 @@ pub(crate) fn show_overlay_if_idle(
     app: &AppHandle,
     controller: &OverlayController,
     duration_seconds: u64,
-) -> Result<usize, String> {
+) -> Result<OverlayStart, String> {
     start_overlay(app, controller, duration_seconds, false)
 }
 
@@ -484,7 +478,8 @@ fn await_overlay_startup(
     plan: &OverlayRunPlan,
     prefix: &str,
     built: BuiltOverlayWindows,
-) -> Result<(), String> {
+    ready_by: Instant,
+) -> Result<Instant, String> {
     let total = built.windows.len();
     let mut ready_receivers = built.ready_receivers.into_iter();
     // On staged platforms every native panel stays hidden until every scene
@@ -497,7 +492,7 @@ fn await_overlay_startup(
                 .next()
                 .ok_or_else(|| format!("missing readiness channel for overlay {index}"))?;
             ready_receiver
-                .recv_timeout(OVERLAY_WINDOW_READY_TIMEOUT)
+                .recv_timeout(ready_by.saturating_duration_since(Instant::now()))
                 .map_err(|error| match error {
                     mpsc::RecvTimeoutError::Timeout => format!(
                         "overlay {index} of {total} did not become ready within {} seconds",
@@ -508,7 +503,16 @@ fn await_overlay_startup(
                     }
                 })
         },
-        || reveal_overlay_windows(&built.windows),
+        || {
+            if Instant::now() >= ready_by {
+                return Err("overlay startup expired before reveal".into());
+            }
+            reveal_overlay_windows(&built.windows)?;
+            if Instant::now() >= ready_by {
+                return Err("overlay startup expired during reveal".into());
+            }
+            Ok(())
+        },
         || {
             rollback_overlay_startup(
                 app,
@@ -519,8 +523,9 @@ fn await_overlay_startup(
             )
         },
     );
+    let visible_at = Instant::now();
     OVERLAY_SCENE_READINESS.clear_prefix(prefix);
-    startup_result
+    startup_result.map(|()| visible_at)
 }
 
 fn start_overlay(
@@ -528,14 +533,14 @@ fn start_overlay(
     controller: &OverlayController,
     duration_seconds: u64,
     replace_existing: bool,
-) -> Result<usize, String> {
+) -> Result<OverlayStart, String> {
     let _start_guard = OVERLAY_START_LOCK
         .lock()
         .map_err(|_| "overlay start lock is poisoned".to_owned())?;
 
     if replace_existing {
-        controller.cancel_all()?;
-        controller.close_windows(app, None, "superseded by a new overlay run")?;
+        controller
+            .supersede(|| controller.close_windows(app, None, "superseded by a new overlay run"))?;
     } else if controller.has_active_run() || overlay_run_exists(app, "overlay-") {
         return Err("another overlay run is already active".into());
     }
@@ -546,16 +551,15 @@ fn start_overlay(
     // overlay was requested by a reminder or another background worker.
     let monitors = available_monitors(app)?;
     let run_id = next_overlay_run_id();
-    let deadline_ms = overlay_deadline_ms(duration_seconds)?;
+    let ready_by = Instant::now() + OVERLAY_WINDOW_READY_TIMEOUT;
+    let deadline_ms = overlay_deadline_ms(duration_seconds, OVERLAY_WINDOW_READY_TIMEOUT)?;
     let plan = plan_overlay_run(run_id, monitors.len(), duration_seconds, deadline_ms)?;
     let prefix = format!("overlay-{}-", plan.run_id);
     let total = plan.labels.len();
-    let starts_at = Instant::now();
-    let completes_at = starts_at + Duration::from_secs(plan.duration_seconds);
-    let closes_at = completes_at + OVERLAY_COMPLETION_GRACE;
-
     let built = build_overlay_windows(app, controller, &monitors, &plan, &prefix)?;
-    await_overlay_startup(app, controller, &plan, &prefix, built)?;
+    let visible_at = await_overlay_startup(app, controller, &plan, &prefix, built, ready_by)?;
+    let completes_at = visible_at + Duration::from_secs(plan.duration_seconds);
+    let closes_at = completes_at + OVERLAY_COMPLETION_GRACE;
     eprintln!(
         "opened overlay run {} on {total} display(s) for {} second(s)",
         plan.run_id, plan.duration_seconds
@@ -584,7 +588,10 @@ fn start_overlay(
             "overlay lifecycle registration failed",
         )
     })?;
-    Ok(total)
+    Ok(OverlayStart {
+        window_count: total,
+        visible_at,
+    })
 }
 
 #[cfg(debug_assertions)]
@@ -613,7 +620,10 @@ pub(crate) fn schedule_automatic_overlay_test(
             return;
         }
         match show_overlay(&app, &controller, duration_seconds) {
-            Ok(count) => eprintln!("automatic overlay test opened {count} window(s)"),
+            Ok(start) => eprintln!(
+                "automatic overlay test opened {} window(s)",
+                start.window_count
+            ),
             Err(error) => eprintln!("automatic overlay test failed: {error}"),
         }
     });

@@ -1,3 +1,4 @@
+// src/lib/diagnostics.ts
 import type { StorageDiagnostic } from "./storage-health";
 
 export type MonitorReport = {
@@ -81,39 +82,35 @@ export function diagnosticsHealthLabel(health: DiagnosticsHealth): string {
   }
 }
 
-export function probeBackend(report: DiagnosticsReport | null): string {
-  if (!report) return "native probes";
-
-  const backend = report.probeBackend;
-  if (backend) {
-    switch (backend.kind) {
-      case "x11":
-        return "X11";
-      case "quartz":
-        return "Quartz";
-      case "win32":
-        return "Win32";
-      case "sway":
-        return backend.candidate
-          ? `Sway ${backend.version} (candidate)`
-          : `Sway ${backend.version}`;
-      case "unsupported": {
-        const platform = report.sessionType?.trim() || report.operatingSystem;
-        return `${platform} (unsupported)`;
-      }
-    }
+function reportedBackend(report: DiagnosticsReport): ProbeBackend {
+  if (report.probeBackend) return report.probeBackend;
+  // Older builds omitted the backend field.
+  if (report.operatingSystem === "macos") return { kind: "quartz" };
+  if (report.operatingSystem === "windows") return { kind: "win32" };
+  if (report.operatingSystem === "linux" && report.sessionType?.trim().toLowerCase() === "x11") {
+    return { kind: "x11" };
   }
+  return { kind: "unsupported" };
+}
 
-  // Fallback for older reports without probeBackend.
-  if (report.operatingSystem === "macos") return "Quartz";
-  if (report.operatingSystem === "windows") return "Win32";
-  if (
-    report.operatingSystem === "linux" &&
-    report.sessionType?.trim().toLowerCase() === "x11"
-  ) {
-    return "X11";
+const probeSources = {
+  x11: { name: "X11", idle: "XScreenSaver extension", fullscreen: "EWMH window state" },
+  quartz: { name: "Quartz", idle: "Quartz event source", fullscreen: "Quartz window list" },
+  win32: { name: "Win32", idle: "Win32 last input", fullscreen: "Win32 foreground window" },
+  sway: { name: "Sway", idle: "Wayland idle notifier", fullscreen: "Sway window tree" },
+  unsupported: { name: "Unsupported", idle: "Unsupported", fullscreen: "Unsupported" }
+};
+
+export function probeBackend(report: DiagnosticsReport | null) {
+  if (!report) return { name: "native probes", idle: "Connecting…", fullscreen: "Connecting…" };
+  const backend = reportedBackend(report);
+  const source = probeSources[backend.kind];
+  if (backend.kind === "sway") {
+    return { ...source, name: `Sway ${backend.version}${backend.candidate ? " (candidate)" : ""}` };
   }
-
-  const platform = report.sessionType?.trim() || report.operatingSystem;
-  return `${platform} (unsupported)`;
+  if (backend.kind === "unsupported") {
+    const platform = report.sessionType?.trim() || report.operatingSystem;
+    return { ...source, name: `${platform} (unsupported)` };
+  }
+  return source;
 }

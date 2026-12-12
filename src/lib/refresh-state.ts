@@ -1,3 +1,4 @@
+// src/lib/refresh-state.ts
 export type RefreshState<T> =
   | { status: "loading"; data: null; error: null; asOfMs: null }
   | { status: "fresh"; data: T; error: null; asOfMs: number }
@@ -37,12 +38,4 @@ export function refreshFailed<T>(
 /** Native storage-unavailable envelopes override retained transport data. */
 export function refreshUnavailable<T>(error: string): RefreshState<T> {
   return { status: "unavailable", data: null, error, asOfMs: null };
-}
-
-/** Stale visualizations stay anchored to the payload's successful capture. */
-export function refreshDisplayAsOfMs(
-  state: RefreshState<unknown>,
-  liveNowMs: number
-): number {
-  return state.status === "stale" ? state.asOfMs : liveNowMs;
 }

@@ -1,3 +1,4 @@
+// src/lib/reminder-status.ts
 import type { StorageLoadHealth } from "./storage-health";
 
 export type ReminderPhase = "working" | "break" | "paused" | "stopped" | "unavailable";
@@ -90,6 +91,21 @@ export function developerOverlayTestLabel(
 ): string {
   if (opening) return "Opening overlay…";
   return status?.overlayActive ? "Overlay active" : "Run overlay test";
+}
+
+export function reminderActionConfirmation(
+  command: ReminderActionCommand,
+  status: ReminderStatus
+): string | null {
+  if (status.actionError) return null;
+  switch (command) {
+    case "pause_reminders":
+      return status.phase === "paused" ? "Reminders paused." : null;
+    case "resume_reminders":
+      return status.phase === "working" ? "Reminders resumed." : null;
+    case "take_break_now":
+      return status.phase === "break" && status.overlayActive ? "Break started." : null;
+  }
 }
 
 export function pauseActionCommand(

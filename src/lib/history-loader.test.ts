@@ -1,3 +1,4 @@
+// src/lib/history-loader.test.ts
 import { describe, expect, test } from "bun:test";
 import {
   buildHistoryCalendarRequest,
@@ -167,7 +168,7 @@ describe("selected history day loading", () => {
     expect(applied[0].breakCounts.find((count) => count.kind === "scheduledShown")?.count).toBe(1);
   });
 
-  test("ignores a slower day after a newer selection is requested", async () => {
+  test.each(["success", "failure"])("ignores a stale day %s after a newer selection", async (outcome) => {
     const calendar = buildHistoryCalendarRequest(Date.parse("2026-08-16T10:30:00Z"), 0);
     const older = buildHistoryDayDetailRequest(calendar, "2026-08-14");
     const newer = buildHistoryDayDetailRequest(calendar, "2026-08-15");
@@ -203,7 +204,12 @@ describe("selected history day loading", () => {
     breaks.get(newer.startMs)?.resolve([]);
     await expect(newerLoad).resolves.toBe("applied");
 
-    activity.get(older.startMs)?.reject(new Error("stale native failure"));
+    breaks.get(older.startMs)?.resolve([]);
+    if (outcome === "success") {
+      activity.get(older.startMs)?.resolve(buckets(older.hourBoundariesMs.length - 1));
+    } else {
+      activity.get(older.startMs)?.reject(new Error("stale native failure"));
+    }
     await expect(olderLoad).resolves.toBe("stale");
     expect(applied).toEqual(["2026-08-15"]);
     expect(failures).toEqual([]);

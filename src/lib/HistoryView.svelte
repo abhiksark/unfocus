@@ -1,3 +1,5 @@
+<!-- src/lib/HistoryView.svelte -->
+
 <script lang="ts">
   import {
     buildHistoryCalendarRequest,
@@ -7,6 +9,7 @@
     historyDateKeyAfterRefresh,
     historyDayIsEmpty,
     historyEscapeAction,
+    historyHasHourlyActivity,
     historyHourDetailLabel,
     historyMonthMarkers,
     moveHistoryGridFocus,
@@ -15,6 +18,7 @@
     type BreakHistoryEvent,
     type HistoryCalendar,
     type HistoryCalendarDay,
+    type HistoryCalendarRequest,
     type HistoryDay,
     type HistoryHourSlot
   } from "$lib/history";
@@ -47,12 +51,8 @@
   let previewHourIndex = $state<number | null>(null);
   let openBreakSlotIndex = $state<number | null>(null);
 
-  // Keep this paired with `calendar`; a pending refresh swaps both only when it applies.
-  let calendarRequest = buildHistoryCalendarRequest(
-    Date.now(),
-    untrack(() => dayStartHour)
-  );
-  let calendarRequested = false;
+  // While a calendar is loading, defer selections until its matching bounds arrive.
+  let calendarRequest: HistoryCalendarRequest | null = null;
   let calendarPointerAnchor: { x: number; y: number } | null = null;
   let calendarPointerPreviewEnabled = $state(false);
   let wasActive = false;
@@ -98,6 +98,7 @@
     selectedBreakStats.filter((stat) => stat.count > 0)
   );
   const selectedDayIsEmpty = $derived(detail ? historyDayIsEmpty(detail) : false);
+  const hourlyOnly = $derived(detail?.totals.isBlank && historyHasHourlyActivity(detail.hourSlots));
   const rangeLabel = $derived(
     calendar
       ? `${formatShortDate(calendar.days[0].startMs)} – ${formatShortDate(
@@ -116,6 +117,7 @@
   const loadCalendar = createHistoryCalendarLoader(
     fetcher,
     (loaded, loadedRequest) => {
+      if (!active) return;
       const nextDateKey = historyDateKeyAfterRefresh(loaded.days, selectedDateKey);
       calendar = loaded;
       calendarRequest = loadedRequest;
@@ -126,6 +128,7 @@
       if (nextDateKey) requestDay(nextDateKey);
     },
     () => {
+      if (!active) return;
       calendarError = "Could not read local activity history. Please try again.";
       calendarLoading = false;
     }
@@ -134,11 +137,13 @@
   const loadDay = createHistoryDayLoader(
     fetcher,
     (loaded) => {
+      if (!active || !calendarRequest) return;
       detail = loaded;
       detailError = null;
       detailLoading = false;
     },
     () => {
+      if (!active || !calendarRequest) return;
       detailError = "Could not read hourly activity and break outcomes for this day.";
       detailLoading = false;
     }
@@ -150,7 +155,7 @@
       Date.now(),
       untrack(() => dayStartHour)
     );
-    calendarRequested = true;
+    calendarRequest = null;
     calendarError = null;
     previewDateKey = null;
     detailError = null;
@@ -169,7 +174,7 @@
 
   function requestDay(dateKey: string): void {
     const day = calendar?.days.find((candidate) => candidate.dateKey === dateKey);
-    if (!day) return;
+    if (!active || !day) return;
     selectedDateKey = dateKey;
     focusedDateKey = dateKey;
     previewDateKey = null;
@@ -179,6 +184,11 @@
     focusedHourIndex = 0;
     previewHourIndex = null;
     openBreakSlotIndex = null;
+    if (!calendarRequest) return;
+    if (historyCalendarNeedsRefresh(active, calendarRequest, Date.now())) {
+      requestCalendar(true);
+      return;
+    }
     void loadDay(buildHistoryDayDetailRequest(calendarRequest, dateKey), {
       activeMs: day.totals.activeMs,
       afkMs: day.totals.afkMs,
@@ -301,6 +311,7 @@
   }
 
   function activityLabel(day: HistoryCalendarDay): string {
+    if (hourlyOnly && day.dateKey === detail?.dateKey) return "Hourly activity available";
     if (day.activityLevel === "no-data") return "No classified activity";
     if (day.totals.activeMs === 0) return "0 active minutes";
     return `${day.totals.activeLabel} active`;
@@ -354,19 +365,17 @@
     const previouslyActive = wasActive;
     const shouldRefresh = historyCalendarNeedsRefresh(
       active,
-      calendarRequested,
       calendarRequest,
       Date.now(),
       previouslyActive
     );
-    const preserveSelection = active && !previouslyActive && calendarRequested;
     if (active !== previouslyActive) {
       calendarPointerAnchor = null;
       calendarPointerPreviewEnabled = false;
       previewDateKey = null;
     }
     wasActive = active;
-    if (shouldRefresh) requestCalendar(preserveSelection);
+    if (shouldRefresh) untrack(() => requestCalendar(true));
   });
 </script>
 
@@ -509,7 +518,9 @@
           <div class="summary-groups">
             <section class="summary-group" aria-labelledby="history-activity-summary-title">
               <h3 id="history-activity-summary-title" class="summary-title">Activity</h3>
-              {#if detail.totals.isBlank}
+              {#if hourlyOnly}
+                <p class="t-micro summary-empty">Daily totals are unavailable. See hourly activity below.</p>
+              {:else if detail.totals.isBlank}
                 <p class="t-micro summary-empty">No classified activity for this day.</p>
               {:else}
                 <div class="stats">

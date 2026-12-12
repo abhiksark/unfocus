@@ -1,3 +1,4 @@
+// src/lib/consumer-dashboard.ts
 import type { DiagnosticsReport } from "./diagnostics";
 import type { ReminderStatus } from "./reminder-status";
 import type {
@@ -296,8 +297,8 @@ export function consumerWarning(input: ConsumerWarningInput): ConsumerWarning | 
   if (input.reminderActionError || input.reminderStatus?.actionError) {
     return {
       kind: "reminder-action",
-      heading: "That reminder change didn’t work",
-      message: "Your previous reminder state was retained. You can try again."
+      heading: "Reminder change couldn’t be confirmed",
+      message: "Check the current reminder status before trying again."
     };
   }
   const settingsStorageUnavailable =
@@ -357,7 +358,7 @@ export function consumerWarning(input: ConsumerWarningInput): ConsumerWarning | 
     return {
       kind: "reminder-status",
       heading: "Reminder controls are temporarily unavailable",
-      message: "Unfocus will retry automatically. Your previous reminder state was retained."
+      message: "Unfocus will retry automatically."
     };
   }
   if (input.diagnosticsError) {

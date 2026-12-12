@@ -1,3 +1,4 @@
+// src/lib/consumer-dashboard.test.ts
 import { describe, expect, test } from "bun:test";
 import {
   consumerReminderPresentation,
@@ -210,6 +211,18 @@ describe("developer reminder heading", () => {
 });
 
 describe("consumer warnings", () => {
+  test("does not promise the previous state when a command times out", () => {
+    for (const input of [
+      { reminderActionError: "timeout" },
+      { reminderStatus: { ...status("working"), actionError: "timeout" } },
+      { reminderStatusError: "timeout" }
+    ]) {
+      const warning = consumerWarning(warningInput(input));
+      expect(warning).not.toBeNull();
+      expect(warning?.message).not.toMatch(/retained|unchanged|kept|timeout/i);
+    }
+  });
+
   test("is absent when the dashboard is healthy", () => {
     expect(consumerWarning(warningInput())).toBeNull();
   });

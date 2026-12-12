@@ -525,17 +525,23 @@ pub(crate) async fn prepare_pre_break_cue(window: WebviewWindow) -> Result<CueLa
     .map_err(|error| format!("cue preparation worker failed: {error}"))?
 }
 
-#[tauri::command]
-pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), String> {
-    let (run_id, deadline) = cue_parameters_from_label(window.label())
+fn cue_skip_run(label: &str, wall_now: SystemTime) -> Result<u64, String> {
+    let (run_id, deadline) = cue_parameters_from_label(label)
         .ok_or("this command is only available to a valid pre-break cue window")?;
-    let now = SystemTime::now()
+    let now = wall_now
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    if now >= u128::from(deadline) {
+    // The scheduler checks the live revision and clock for scheduled cues.
+    if label.starts_with("cue-preview-") && now >= u128::from(deadline) {
         return Err("this cue has already ended".into());
     }
+    Ok(run_id)
+}
+
+#[tauri::command]
+pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), String> {
+    let run_id = cue_skip_run(window.label(), SystemTime::now())?;
     if window.label().starts_with("cue-preview-") {
         let controller = window.state::<PreBreakCueController>();
         let preview = {
@@ -1468,6 +1474,15 @@ fn create_cue_window(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_previews_expire_by_label_before_scheduler_authorization() {
+        let now = UNIX_EPOCH + Duration::from_millis(90_000);
+        assert_eq!(cue_skip_run("cue-42-90000", now).unwrap(), 42);
+        assert!(cue_skip_run("cue-preview-42-90000", now).is_err());
+        assert_eq!(cue_skip_run("cue-preview-42-90001", now).unwrap(), 42);
+        assert!(cue_skip_run("main", now).is_err());
+    }
+
     #[test]
     fn skip_authorization_requires_the_current_uncancelled_production_run() {
         let mut cue = PreBreakCue::new(true, PreBreakCueController::default());

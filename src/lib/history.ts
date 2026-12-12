@@ -1,3 +1,4 @@
+// src/lib/history.ts
 import {
   breakOutcomeStats,
   type BreakOutcomeKind,
@@ -40,23 +41,25 @@ export function historyActivityLevel(totals: {
   return 4;
 }
 
-/**
- * True when a selected day has neither classified presence nor break outcomes.
- * Daily totals and hourly detail are separate bounded reads, so inspect both.
- */
+// Daily totals and hourly detail are separate reads and can disagree.
+export function historyHasHourlyActivity(
+  hourSlots: Array<{ activeMs: number; afkMs: number }>
+): boolean {
+  return hourSlots.some(
+    ({ activeMs, afkMs }) =>
+      (Number.isFinite(activeMs) && activeMs > 0) ||
+      (Number.isFinite(afkMs) && afkMs > 0)
+  );
+}
+
 export function historyDayIsEmpty(day: {
   totals: { isBlank: boolean };
   breakCounts: Array<{ count: number }>;
   hourSlots: Array<{ activeMs: number; afkMs: number }>;
 }): boolean {
-  const hasHourlyPresence = day.hourSlots.some(
-    ({ activeMs, afkMs }) =>
-      (Number.isFinite(activeMs) && activeMs > 0) ||
-      (Number.isFinite(afkMs) && afkMs > 0)
-  );
   return (
     day.totals.isBlank &&
-    !hasHourlyPresence &&
+    !historyHasHourlyActivity(day.hourSlots) &&
     !day.breakCounts.some(({ count }) => Number.isFinite(count) && count > 0)
   );
 }
@@ -188,19 +191,17 @@ export function historyActivationUsesKeyboard(detail: number): boolean {
 
 export function historyCalendarNeedsRefresh(
   active: boolean,
-  calendarRequested: boolean,
-  request: HistoryCalendarRequest,
+  request: HistoryCalendarRequest | null,
   nowMs: number,
   wasActive = active
 ): boolean {
   if (!active) return false;
-  if (!wasActive || !calendarRequested) return true;
-  const anchorMs = request.pages[0]?.endMs;
-  return (
-    anchorMs === undefined ||
-    historyDayBoundsAt(anchorMs, request.dayStartHour).startMs !==
-      historyDayBoundsAt(nowMs, request.dayStartHour).startMs
-  );
+  if (!wasActive || !request) return true;
+  const newest = request.pages[0]?.days.at(-1);
+  if (!newest || nowMs < newest.endMs) return true;
+  // At the exact day boundary the newest nonempty interval ends yesterday.
+  return nowMs > newest.endMs &&
+    newest.startMs !== historyDayBoundsAt(nowMs, request.dayStartHour).startMs;
 }
 
 export function historyEscapeAction(
@@ -296,18 +297,17 @@ function dayKey(timestampMs: number): string {
   return `${year}-${month}-${day}`;
 }
 
-function formatDayLabel(timestampMs: number): string {
-  return new Intl.DateTimeFormat([], {
+function historyLabels() {
+  const day = new Intl.DateTimeFormat([], {
     weekday: "short",
     month: "short",
     day: "numeric"
-  }).format(new Date(timestampMs));
-}
-
-function formatHourLabel(wallHour: number): string {
-  return new Intl.DateTimeFormat([], { hour: "numeric" }).format(
-    new Date(2026, 0, 15, wallHour, 0, 0, 0)
+  });
+  const hour = new Intl.DateTimeFormat([], { hour: "numeric" });
+  const hours = Array.from({ length: HOURS_PER_DAY }, (_, wallHour) =>
+    hour.format(new Date(2026, 0, 15, wallHour))
   );
+  return { day, hours };
 }
 
 function slotIndexForWallHour(wallHour: number, dayStartHour: number): number {
@@ -386,7 +386,8 @@ export function historyDayBoundsAt(
 export function buildHistoryPageRequest(
   pageIndex: number,
   nowMs: number,
-  dayStartHour: number = DEFAULT_DAY_START_HOUR
+  dayStartHour: number = DEFAULT_DAY_START_HOUR,
+  labels = historyLabels()
 ): HistoryPageRequest {
   const normalizedDayStart = normalizeDayStartHour(dayStartHour);
   const currentNowMs = requireFiniteMs(nowMs, "nowMs");
@@ -433,7 +434,7 @@ export function buildHistoryPageRequest(
       return {
         slotIndex,
         wallHour,
-        label: formatHourLabel(wallHour),
+        label: labels.hours[wallHour],
         bucketIndexes: []
       };
     });
@@ -442,13 +443,14 @@ export function buildHistoryPageRequest(
     while (hourStartMs < nextDayStartMs) {
       const bucketIndex = hourBoundariesMs.length - 1;
       const nextWallHour = new Date(hourStartMs);
-      nextWallHour.setHours(nextWallHour.getHours() + 1, 0, 0, 0);
+      const wallHour = nextWallHour.getHours();
+      const wallEndMs = nextWallHour.setHours(wallHour + 1, 0, 0, 0);
+      // During a multi-hour rollback setHours can pick the earlier occurrence.
       const hourEndMs = Math.min(
         nextDayStartMs,
         hourStartMs + MILLIS_PER_HOUR,
-        nextWallHour.getTime()
+        wallEndMs > hourStartMs ? wallEndMs : Infinity
       );
-      const wallHour = new Date(hourStartMs).getHours();
       hourSlots[slotIndexForWallHour(wallHour, normalizedDayStart)].bucketIndexes.push(
         bucketIndex
       );
@@ -459,7 +461,7 @@ export function buildHistoryPageRequest(
     days.push({
       index,
       dateKey: dayKey(dayStartMs),
-      label: formatDayLabel(dayStartMs),
+      label: labels.day.format(dayStartMs),
       startMs: dayStartMs,
       endMs: nextDayStartMs,
       hourSlots
@@ -483,8 +485,9 @@ export function buildHistoryPages(
   nowMs: number,
   dayStartHour: number = DEFAULT_DAY_START_HOUR
 ): HistoryPageRequest[] {
+  const labels = historyLabels();
   return Array.from({ length: HISTORY_PAGE_COUNT }, (_, pageIndex) =>
-    buildHistoryPageRequest(pageIndex, nowMs, dayStartHour)
+    buildHistoryPageRequest(pageIndex, nowMs, dayStartHour, labels)
   );
 }
 

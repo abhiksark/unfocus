@@ -132,7 +132,6 @@
     onRetrySettings
   }: Props = $props();
 
-  const isMac = $derived(report?.operatingSystem === "macos");
   const showCuePreview = $derived(developerCuePreviewVisible(report));
   const health = $derived(diagnosticsHealth(report, diagnosticsError));
   const healthLabel = $derived(diagnosticsHealthLabel(health));
@@ -233,14 +232,12 @@
   const idleCaption = $derived(
     report?.idleStatus === "pending"
       ? "Waiting for the first probe reading"
-      : report?.idleError ??
-        (report ? (isMac ? "Quartz event source" : "XScreenSaver extension") : "Connecting…")
+      : report?.idleError ?? backend.idle
   );
   const fullscreenCaption = $derived(
     report?.fullscreenStatus === "pending"
       ? "Waiting for the first probe reading"
-      : report?.fullscreenError ??
-        (report ? (isMac ? "Quartz window list" : "EWMH window state") : "Connecting…")
+      : report?.fullscreenError ?? backend.fullscreen
   );
 </script>
 
@@ -258,7 +255,7 @@
       <div>
         <p class="eyebrow">Developer mode</p>
         <h1 data-type-role="ui">{timerHeading}</h1>
-        <p class="lede">Native evidence from Tauri and {backend}—not mocked browser data.</p>
+        <p class="lede">Native readings from Tauri and {backend.name}.</p>
       </div>
     </div>
     <div class="header-actions">
@@ -300,12 +297,12 @@
   {/if}
   {#if reminderActionError}
     <div class="error" role="alert">
-      Could not update reminder state: {reminderActionError}. The existing timer state was kept.
+      Could not confirm the reminder change. {reminderActionError}
     </div>
   {/if}
   {#if reminderStatus?.actionError}
     <div class="error" role="alert">
-      Last reminder action failed: {reminderStatus.actionError}. The existing timer state was kept.
+      Could not confirm the last reminder action. {reminderStatus.actionError}
     </div>
   {/if}
   {#if overlayError}

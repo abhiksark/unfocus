@@ -13,10 +13,7 @@ use std::sync::atomic::AtomicBool;
 type PreparationCache = Arc<Mutex<(ManualPreparationStatus, Instant)>>;
 
 use crate::{
-    activity::{
-        epoch_ms, ActivityPresentationContext, ActivityTrackerHandle, LONG_ACTIVE_SECONDS,
-        LONG_AFK_SECONDS,
-    },
+    activity::{epoch_ms, ActivityTrackerHandle, AFK_THRESHOLD_SECONDS, DEEP_BLOCK_MIN_SECONDS},
     authorize_main_caller,
     break_ledger::{BreakEventKind, BreakLedgerHandle},
     overlay::{
@@ -921,15 +918,27 @@ enum ReminderControlCommand {
 
 #[derive(Debug)]
 struct ReminderControlRequest {
+    queued_at: Instant,
     attempt_id: u64,
     command: ReminderControlCommand,
     response: Option<SyncSender<ReminderActionResponse>>,
 }
 
 impl ReminderControlRequest {
-    fn cancels_pre_break_cue(&self) -> bool {
+    fn command_at(&self, now: Instant) -> Result<&ReminderControlCommand, String> {
+        if !matches!(self.command, ReminderControlCommand::SynchronizeSettings)
+            && now.saturating_duration_since(self.queued_at) >= REMINDER_CONTROL_TIMEOUT
+        {
+            return Err("reminder request expired before execution".into());
+        }
+        Ok(&self.command)
+    }
+}
+
+impl ReminderControlCommand {
+    fn cancels_cue_preview(&self) -> bool {
         matches!(
-            self.command,
+            self,
             ReminderControlCommand::Action(
                 ReminderAction::Pause | ReminderAction::Resume | ReminderAction::TakeBreakNow
             )
@@ -969,6 +978,7 @@ impl ReminderControl {
     pub(crate) fn dispatch(&self, action: ReminderAction) -> Result<(), String> {
         self.ensure_action_available(action)?;
         self.send(ReminderControlRequest {
+            queued_at: Instant::now(),
             attempt_id: self.next_attempt_id(),
             command: ReminderControlCommand::Action(action),
             response: None,
@@ -980,6 +990,7 @@ impl ReminderControl {
         let (response, receiver) = mpsc::sync_channel(1);
         let attempt_id = self.next_attempt_id();
         self.send(ReminderControlRequest {
+            queued_at: Instant::now(),
             attempt_id,
             command: ReminderControlCommand::Action(action),
             response: Some(response),
@@ -1035,6 +1046,7 @@ impl ReminderControl {
         };
         let (response, receiver) = mpsc::sync_channel(1);
         self.send(ReminderControlRequest {
+            queued_at: Instant::now(),
             attempt_id: self.next_attempt_id(),
             command,
             response: Some(response),
@@ -1057,6 +1069,7 @@ impl ReminderControl {
     fn notify_settings_changed(&self) -> Result<(), String> {
         self.sender
             .try_send(ReminderControlRequest {
+                queued_at: Instant::now(),
                 attempt_id: 0,
                 command: ReminderControlCommand::SynchronizeSettings,
                 response: None,
@@ -1584,9 +1597,7 @@ impl ReminderTimer {
     }
 }
 
-/// Why a due break was or was not shown. Probe data and optional activity
-/// context only affect presentation (and natural-break credit for idle); they
-/// never advance the pure clock.
+/// Why a due break was or was not shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BreakPresentation {
     Show,
@@ -1601,14 +1612,11 @@ enum BreakPresentation {
 /// disables breaks. Idle long enough for a natural break is reported separately
 /// so the scheduler can credit work without a silent break phase.
 ///
-/// When `activity` history is available, issue #61 adapts presentation only:
-/// long continuous active requires a real AFK for natural credit; long AFK
-/// still prefers natural credit when idle ≥ break length. Fullscreen always
-/// wins. Empty history falls back to the legacy idle/fullscreen rules.
+/// After sustained work, require a full AFK interval instead of a short idle.
 fn break_presentation(
     probes: &ProbeSnapshot,
     break_duration: Duration,
-    activity: Option<ActivityPresentationContext>,
+    active_for: Duration,
 ) -> BreakPresentation {
     // Fullscreen is never overridden by adaptation (#61 decision 5).
     if matches!(
@@ -1622,62 +1630,49 @@ fn break_presentation(
         // Pending and failed idle probes both fail open and show the break.
         return BreakPresentation::Show;
     };
-    let idle_seconds = *idle_seconds;
-    let break_secs = break_duration.as_secs();
-
-    if let Some(ctx) = activity.filter(|ctx| ctx.history_available) {
-        if ctx.continuous_active_seconds >= LONG_ACTIVE_SECONDS {
-            // After deep continuous work, micro-idle equal only to a short break
-            // is not enough; require a real AFK-length rest for natural credit.
-            let required = break_secs.max(LONG_AFK_SECONDS);
-            if idle_seconds >= required {
-                return BreakPresentation::NaturalIdle;
-            }
-            return BreakPresentation::Show;
-        }
-        if ctx.recent_afk_seconds >= LONG_AFK_SECONDS {
-            if idle_seconds >= break_secs {
-                return BreakPresentation::NaturalIdle;
-            }
-            return BreakPresentation::Show;
-        }
-    }
-
-    if idle_seconds >= break_secs {
+    let required = if active_for.as_secs() >= DEEP_BLOCK_MIN_SECONDS {
+        AFK_THRESHOLD_SECONDS.max(break_duration.as_secs())
+    } else {
+        break_duration.as_secs()
+    };
+    if *idle_seconds >= required {
         return BreakPresentation::NaturalIdle;
     }
     BreakPresentation::Show
 }
 
-// The wall clock is injected once per scheduler iteration and reused across
-// every call in that pass (see `start_scheduler`), rather than sampled
-// locally, which pushed this seam past clippy's default argument threshold.
-#[allow(clippy::too_many_arguments)]
 fn execute_reminder_action(
     action: ReminderAction,
     now: Duration,
     wall_now: SystemTime,
     timer: &mut ReminderTimer,
-    settings_manager: &ReminderSettingsManager,
-    app: &AppHandle,
-    overlay_controller: &OverlayController,
-    break_ledger: &BreakLedgerHandle,
+    context: &ReminderSchedulerContext,
+    started_at: Instant,
 ) -> Result<(), String> {
     match action {
         ReminderAction::Pause if timer.phase == ReminderPhase::Working => {
-            start_bounded_pause(timer, now, || settings_manager.pause_for(PAUSE_DURATION))?;
+            start_bounded_pause(timer, now, || {
+                context.settings_manager.pause_for(PAUSE_DURATION)
+            })?;
         }
         ReminderAction::Resume if timer.phase == ReminderPhase::Paused => {
-            resume_from_pause(timer, now, wall_now, || settings_manager.clear_pause())?;
+            resume_from_pause(timer, now, wall_now, || {
+                context.settings_manager.clear_pause()
+            })?;
         }
         ReminderAction::TakeBreakNow if timer.phase == ReminderPhase::Working => {
             let settings = timer.settings;
-            start_manual_break(timer, now, |break_duration| {
-                show_overlay_if_idle(app, overlay_controller, break_duration.as_secs()).map(|_| ())
+            start_manual_break(timer, |duration| {
+                show_overlay_if_idle(
+                    &context.app,
+                    &context.overlay_controller,
+                    duration.as_secs(),
+                )
+                .map(|start| start.visible_at.saturating_duration_since(started_at))
             })?;
             // Only record after the timer transition commits (overlay built).
             if timer.phase == ReminderPhase::Break {
-                break_ledger.record(
+                context.break_ledger.record(
                     BreakEventKind::ManualTakeBreak,
                     settings.work_minutes,
                     settings.break_seconds,
@@ -1726,8 +1721,7 @@ fn resume_from_pause(
 
 fn start_manual_break(
     timer: &mut ReminderTimer,
-    now: Duration,
-    present: impl FnOnce(Duration) -> Result<(), String>,
+    present: impl FnOnce(Duration) -> Result<Duration, String>,
 ) -> Result<(), String> {
     if timer.phase != ReminderPhase::Working {
         return Ok(());
@@ -1736,8 +1730,8 @@ fn start_manual_break(
     // Build the synchronized overlay before committing the timer transition.
     // A native window failure therefore leaves the authoritative work phase
     // and deadline unchanged.
-    present(timer.break_duration())?;
-    let break_started = timer.take_break_now(now);
+    let visible_at = present(timer.break_duration())?;
+    let break_started = timer.take_break_now(visible_at);
     debug_assert!(break_started);
     Ok(())
 }
@@ -1747,15 +1741,10 @@ fn start_manual_break(
 /// `Show` is only returned when the overlay was created successfully so the
 /// break ledger does not invent a "shown" outcome for a failed cover.
 fn present_scheduled_break(
-    app: &AppHandle,
-    probe_cache: &ProbeCache,
-    activity_tracker: &ActivityTrackerHandle,
-    overlay_controller: &OverlayController,
-    break_duration: Duration,
+    timer: &mut ReminderTimer,
+    decision: BreakPresentation,
+    present: impl FnOnce(Duration) -> Result<Duration, String>,
 ) -> Option<BreakPresentation> {
-    let probes = probe_cache.snapshot();
-    let activity = activity_tracker.presentation_context(epoch_ms(SystemTime::now()));
-    let decision = break_presentation(&probes, break_duration, Some(activity));
     match decision {
         BreakPresentation::NaturalIdle => {
             eprintln!("scheduled break credited as natural rest because the user is already idle");
@@ -1768,8 +1757,11 @@ fn present_scheduled_break(
         BreakPresentation::Show => {}
     }
 
-    match show_overlay(app, overlay_controller, break_duration.as_secs()) {
-        Ok(_) => Some(BreakPresentation::Show),
+    match present(timer.break_duration()) {
+        Ok(visible_at) => {
+            timer.phase_started_at = visible_at;
+            Some(BreakPresentation::Show)
+        }
         Err(error) => {
             eprintln!("could not present scheduled break: {error}");
             None
@@ -1822,7 +1814,7 @@ struct ReminderScheduler {
     started_at: Instant,
     runtime: ReminderSchedulerRuntime,
     control_connected: bool,
-    last_sample: Option<(SystemTime, Duration)>,
+    activity: LiveActivity,
     pre_break_cue: PreBreakCue,
     #[cfg(target_os = "macos")]
     manual_preparation: ManualPreparation,
@@ -1937,16 +1929,26 @@ fn reconcile_scheduler_iteration(
 }
 
 impl ReminderScheduler {
-    fn new(context: ReminderSchedulerContext) -> Self {
-        let initial = context.settings_manager.authoritative_snapshot();
-        let started_at = initial.map_or_else(Instant::now, |snapshot| snapshot.changed_at);
-        let wall_now = SystemTime::now();
-        let runtime = ReminderSchedulerRuntime::new(initial, Duration::ZERO, wall_now);
+    fn initial_state(
+        initial: Option<ReminderSettingsSnapshot>,
+        observed_at: Instant,
+        wall_now: SystemTime,
+    ) -> (Instant, ReminderSchedulerRuntime, TraySnapshot) {
+        let started_at = initial.map_or(observed_at, |snapshot| snapshot.changed_at);
+        let now = observed_at.saturating_duration_since(started_at);
+        let runtime = ReminderSchedulerRuntime::new(initial, now, wall_now);
         let initial_snapshot = runtime
             .timer()
             .map_or_else(TraySnapshot::unavailable, |timer| {
-                timer.tray_snapshot(Duration::ZERO, wall_now, runtime.settings_revision, false)
+                timer.tray_snapshot(now, wall_now, runtime.settings_revision, false)
             });
+        (started_at, runtime, initial_snapshot)
+    }
+
+    fn new(context: ReminderSchedulerContext) -> Self {
+        let initial = context.settings_manager.authoritative_snapshot();
+        let (started_at, runtime, initial_snapshot) =
+            Self::initial_state(initial, Instant::now(), SystemTime::now());
         context.tray_status.publish(initial_snapshot);
         let pre_break_cue_controller = context.pre_break_cue_controller.clone();
         Self {
@@ -1958,10 +1960,7 @@ impl ReminderScheduler {
             manual_preparation: ManualPreparation::default(),
             #[cfg(target_os = "macos")]
             preparation_request_valid: None,
-            // Loop-local, not on `ReminderTimer`: the timer stays pure and
-            // clock-injected. `None` on the first iteration, so it never
-            // rebases before there is a prior sample to diverge from.
-            last_sample: None,
+            activity: LiveActivity::default(),
             pre_break_cue: PreBreakCue::new(
                 pre_break_cue_platform_enabled(qualified_x11_session(), cfg!(target_os = "macos")),
                 pre_break_cue_controller,
@@ -1982,18 +1981,13 @@ impl ReminderScheduler {
         let wall_now = SystemTime::now();
         let now = self.started_at.elapsed();
         self.apply_latest_settings(now, wall_now);
-        let probes = self.observe_activity();
         self.rebase_after_clock_discontinuity(now, wall_now);
+        let probes = self.context.probe_cache.snapshot();
+        self.activity
+            .observe(&self.context.activity_tracker, now, wall_now, &probes);
 
-        if request
-            .as_ref()
-            .is_some_and(ReminderControlRequest::cancels_pre_break_cue)
-        {
-            self.pre_break_cue
-                .cancel(&self.context.app, "reminder action requested");
-        }
         let action_result = self.execute_request(request.as_ref(), now, wall_now);
-        self.handle_transition(now, wall_now);
+        self.handle_transition(now, wall_now, &probes);
         #[cfg(target_os = "macos")]
         self.process_manual_preparation(now, wall_now);
         let snapshot = self.snapshot_and_reconcile_cue(now, wall_now, &probes);
@@ -2034,24 +2028,12 @@ impl ReminderScheduler {
         let _ = reconciliation;
     }
 
-    fn observe_activity(&self) -> ProbeSnapshot {
-        // Activity segmentation is observe-only: probe failures freeze
-        // classification and never change the pure reminder clock.
-        let probes = self.context.probe_cache.snapshot();
-        observe_activity_snapshot(
-            &self.context.activity_tracker,
-            epoch_ms(SystemTime::now()),
-            &probes,
-        );
-        probes
-    }
-
     fn rebase_after_clock_discontinuity(&mut self, now: Duration, wall_now: SystemTime) {
         // Detect an NTP/manual step or a suspend where `Instant` observes it.
         // Rebase before ticking so a jump cannot fire a stale deadline or
         // strand Working for the size of a backward step. This mirrors the
         // pinned test-only lifecycle discontinuity contract.
-        if let Some((prev_wall, prev_mono)) = self.last_sample {
+        if let Some((prev_wall, prev_mono)) = self.activity.last_sample {
             let wall_delta_ms = match wall_now.duration_since(prev_wall) {
                 Ok(forward) => i64::try_from(forward.as_millis()).unwrap_or(i64::MAX),
                 Err(backward) => {
@@ -2073,8 +2055,6 @@ impl ReminderScheduler {
                 }
             }
         }
-        // Updated every iteration so one jump cannot trigger repeated rebases.
-        self.last_sample = Some((wall_now, now));
     }
 
     fn execute_request(
@@ -2084,10 +2064,24 @@ impl ReminderScheduler {
         wall_now: SystemTime,
     ) -> Option<Result<(), String>> {
         let request = request?;
+        let command = match request.command_at(Instant::now()) {
+            Ok(command) => command,
+            Err(error) => {
+                self.context
+                    .action_health
+                    .record_failure(request.attempt_id, error.clone());
+                return Some(Err(error));
+            }
+        };
+        // Reconcile the scheduled cue with the resulting timer state. A failed
+        // action must not dismiss it or consume a second creation attempt.
+        if command.cancels_cue_preview() {
+            self.pre_break_cue.cancel_preview(&self.context.app);
+        }
         #[cfg(target_os = "macos")]
         let settings_revision = self.runtime.settings_revision;
         #[cfg(target_os = "macos")]
-        if matches!(request.command, ReminderControlCommand::Action(_)) {
+        if matches!(command, ReminderControlCommand::Action(_)) {
             self.manual_preparation.clear();
         }
         let Some(timer) = self.runtime.timer_mut() else {
@@ -2095,7 +2089,7 @@ impl ReminderScheduler {
                 "automatic reminders are unavailable until saved timing is recovered".into(),
             ));
         };
-        match request.command.clone() {
+        match command.clone() {
             ReminderControlCommand::Action(action) => {
                 let result = if let ReminderAction::SkipCue(run_id) = action {
                     self.skip_cue(run_id, now, wall_now)
@@ -2105,10 +2099,8 @@ impl ReminderScheduler {
                         now,
                         wall_now,
                         timer,
-                        &self.context.settings_manager,
-                        &self.context.app,
-                        &self.context.overlay_controller,
-                        &self.context.break_ledger,
+                        &self.context,
+                        self.started_at,
                     )
                 };
                 match &result {
@@ -2167,10 +2159,12 @@ impl ReminderScheduler {
         Ok(())
     }
 
-    fn handle_transition(&mut self, now: Duration, wall_now: SystemTime) {
+    fn handle_transition(&mut self, now: Duration, wall_now: SystemTime, probes: &ProbeSnapshot) {
         match self.runtime.tick(now, wall_now) {
             Some(ReminderTransition::ResumeWorking) => self.clear_expired_pause(),
-            Some(ReminderTransition::StartBreak) => self.start_scheduled_break(now, wall_now),
+            Some(ReminderTransition::StartBreak) => {
+                self.start_scheduled_break(now, wall_now, probes)
+            }
             Some(ReminderTransition::EndBreak) | None => {}
         }
     }
@@ -2189,7 +2183,12 @@ impl ReminderScheduler {
         }
     }
 
-    fn start_scheduled_break(&mut self, now: Duration, wall_now: SystemTime) {
+    fn start_scheduled_break(
+        &mut self,
+        now: Duration,
+        wall_now: SystemTime,
+        probes: &ProbeSnapshot,
+    ) {
         #[cfg(target_os = "macos")]
         self.manual_preparation.clear();
         let Some(timer) = self.runtime.timer_mut() else {
@@ -2197,15 +2196,18 @@ impl ReminderScheduler {
         };
         self.pre_break_cue.cancel_preview(&self.context.app);
         let settings = timer.settings;
+        let decision =
+            break_presentation(probes, timer.break_duration(), self.activity.active_for());
         let presentation = hold_scheduled_cue_until_presented(
             || {
-                present_scheduled_break(
-                    &self.context.app,
-                    &self.context.probe_cache,
-                    &self.context.activity_tracker,
-                    &self.context.overlay_controller,
-                    timer.break_duration(),
-                )
+                present_scheduled_break(timer, decision, |duration| {
+                    show_overlay(
+                        &self.context.app,
+                        &self.context.overlay_controller,
+                        duration.as_secs(),
+                    )
+                    .map(|start| start.visible_at.saturating_duration_since(self.started_at))
+                })
             },
             || {
                 self.pre_break_cue
@@ -2251,18 +2253,15 @@ impl ReminderScheduler {
             self.manual_preparation.clear();
         }
         if self.manual_preparation.take_due(now) {
-            self.pre_break_cue
-                .cancel(&self.context.app, "manual break preparation completed");
+            self.pre_break_cue.cancel_preview(&self.context.app);
             if let Some(timer) = self.runtime.timer_mut() {
                 let result = execute_reminder_action(
                     ReminderAction::TakeBreakNow,
                     now,
                     wall_now,
                     timer,
-                    &self.context.settings_manager,
-                    &self.context.app,
-                    &self.context.overlay_controller,
-                    &self.context.break_ledger,
+                    &self.context,
+                    self.started_at,
                 );
                 let attempt_id = self
                     .context
@@ -2309,15 +2308,7 @@ impl ReminderScheduler {
                 .is_some_and(|remaining| (1..=CUE_LEAD_MILLISECONDS).contains(&remaining));
         let cue_presentation_allowed = !cue_in_lead_window
             || matches!(
-                break_presentation(
-                    probes,
-                    timer.break_duration(),
-                    Some(
-                        self.context
-                            .activity_tracker
-                            .presentation_context(epoch_ms(wall_now)),
-                    ),
-                ),
+                break_presentation(probes, timer.break_duration(), self.activity.active_for(),),
                 BreakPresentation::Show
             );
         self.pre_break_cue.reconcile(
@@ -2349,17 +2340,51 @@ impl ReminderScheduler {
     }
 }
 
-fn observe_activity_snapshot(
-    activity_tracker: &ActivityTrackerHandle,
-    now_ms: u64,
-    probes: &ProbeSnapshot,
-) {
-    match &probes.idle_seconds {
-        ProbeReading::Pending => {}
-        ProbeReading::Available(idle_seconds) => {
-            activity_tracker.observe(now_ms, Some(*idle_seconds));
+#[derive(Default)]
+struct LiveActivity {
+    last_sample: Option<(SystemTime, Duration)>,
+    active_since: Option<Duration>,
+}
+
+impl LiveActivity {
+    fn observe(
+        &mut self,
+        tracker: &ActivityTrackerHandle,
+        now: Duration,
+        wall_now: SystemTime,
+        probes: &ProbeSnapshot,
+    ) {
+        // A suspended loop can skip hours even when both clocks advance equally.
+        let gap = self
+            .last_sample
+            .replace((wall_now, now))
+            .is_some_and(|(wall, mono)| {
+                now.saturating_sub(mono) > CLOCK_DIVERGENCE_TOLERANCE
+                    || wall_now
+                        .duration_since(wall)
+                        .map_or(true, |elapsed| elapsed > CLOCK_DIVERGENCE_TOLERANCE)
+            });
+        let idle = match probes.idle_seconds {
+            ProbeReading::Pending => {
+                self.active_since = None;
+                return;
+            }
+            ProbeReading::Available(seconds) => Some(seconds),
+            ProbeReading::Failed(_) => None,
+        };
+        self.active_since = if idle.is_some_and(|seconds| seconds < AFK_THRESHOLD_SECONDS) {
+            Some(self.active_since.filter(|_| !gap).unwrap_or(now))
+        } else {
+            None
+        };
+        tracker.observe_sample(epoch_ms(wall_now), idle, gap);
+    }
+
+    fn active_for(&self) -> Duration {
+        match (self.active_since, self.last_sample) {
+            (Some(start), Some((_, now))) => now.saturating_sub(start),
+            _ => Duration::ZERO,
         }
-        ProbeReading::Failed(_) => activity_tracker.observe(now_ms, None),
     }
 }
 
@@ -2419,12 +2444,7 @@ mod tests {
             .begin(Duration::ZERO, (0, timer.state_revision))
             .unwrap();
         assert!(preparation.take_due(Duration::from_secs(3)));
-        assert!(
-            start_manual_break(&mut timer, Duration::from_secs(3), |_| Err(
-                "overlay failed".into()
-            ))
-            .is_err()
-        );
+        assert!(start_manual_break(&mut timer, |_| Err("overlay failed".into())).is_err());
         assert_eq!(
             timer.tray_snapshot(Duration::ZERO, UNIX_EPOCH, 0, false),
             original
@@ -2569,6 +2589,18 @@ mod tests {
     }
 
     #[test]
+    fn relative_cue_skip_follows_the_monotonic_clock_after_a_wall_clock_step() {
+        let mut timer = ReminderTimer::with_defaults(Duration::ZERO);
+        let jumped = UNIX_EPOCH + Duration::from_secs(8 * 3600);
+        timer.rebase_work_deadline(jumped);
+        assert!(timer.skip_upcoming(0, Duration::from_secs(1190), jumped));
+        assert_eq!(
+            timer.work_deadline,
+            WorkDeadline::Monotonic(Duration::from_secs(2420))
+        );
+    }
+
+    #[test]
     fn skip_rejects_outside_lead_expired_paused_and_stale_cycles() {
         for seconds in [0, 1139, 1200, 1201] {
             let mut timer = ReminderTimer::with_defaults(Duration::ZERO);
@@ -2626,6 +2658,82 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_history_write_does_not_delay_controls_or_a_due_break() {
+        let directory = TestDirectory::new();
+        let tracker = ActivityTrackerHandle::initialize(&directory.path);
+        let (started, release) = crate::storage_recovery::install_replacement_barrier(
+            directory.path.join("activity-history.json"),
+        );
+        let (sent, received) = mpsc::channel();
+        let start = SystemTime::now();
+        let mut timer = ReminderTimer::new(Duration::ZERO, settings(1, 20), start);
+        let tray = TrayStatus::default();
+        tray.publish(timer.tray_snapshot(Duration::ZERO, start, 0, false));
+        let (control, requests) = ReminderControl::channel(tray);
+        let scheduler = std::thread::spawn(move || {
+            let mut activity = LiveActivity::default();
+            activity.observe(&tracker, Duration::ZERO, start, &probes(0, false));
+            let request = requests.recv().unwrap();
+            let now = Duration::from_secs(30);
+            activity.observe(&tracker, now, start + now, &probes(0, false));
+            assert!(matches!(
+                request.command_at(Instant::now()),
+                Ok(ReminderControlCommand::Action(ReminderAction::Pause))
+            ));
+            start_bounded_pause(&mut timer, now, || Ok(())).unwrap();
+            let resume = now + PAUSE_DURATION;
+            assert_eq!(
+                timer.tick(resume, start + resume),
+                Some(ReminderTransition::ResumeWorking)
+            );
+            let due = resume + Duration::from_secs(60);
+            activity.observe(&tracker, due, start + due, &probes(0, false));
+            sent.send(timer.tick(due, start + due)).unwrap();
+        });
+
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        control.dispatch(ReminderAction::Pause).unwrap();
+        let result = received.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        scheduler.join().unwrap();
+        assert_eq!(result.unwrap(), Some(ReminderTransition::StartBreak));
+    }
+
+    #[test]
+    fn scheduler_leaves_unsampled_time_unclassified_after_a_clock_jump_or_stall() {
+        let hour = 3_600;
+        for (idle, wall_gap, mono_gap) in [
+            (0, 8 * hour, 0),
+            (400, 8 * hour, 8 * hour),
+            (0, 2, 8 * hour),
+        ] {
+            let directory = TestDirectory::new();
+            let tracker = ActivityTrackerHandle::initialize(&directory.path);
+            let start = SystemTime::now();
+            let mut activity = LiveActivity::default();
+            let mut sample = |wall, mono, idle| {
+                activity.observe(
+                    &tracker,
+                    Duration::from_secs(mono),
+                    start + Duration::from_secs(wall),
+                    &probes(idle, false),
+                );
+            };
+            sample(0, 0, 0);
+            sample(1, 1, 0);
+            sample(1 + wall_gap, 1 + mono_gap, idle);
+            sample(2 + wall_gap, 2 + mono_gap, idle);
+            let after = tracker
+                .snapshot(epoch_ms(start + Duration::from_secs(2 + wall_gap)))
+                .data
+                .unwrap();
+            assert_eq!(after.active_seconds, if idle == 0 { 2 } else { 1 });
+            assert_eq!(after.afk_seconds, u64::from(idle != 0));
+            assert_eq!(after.longest_active_seconds, 1);
+        }
+    }
+
+    #[test]
     fn scheduler_probe_snapshot_preserves_pending_then_recovers_after_failure() {
         use crate::activity::{ActivityKind, ActivityProbeStatus};
 
@@ -2633,10 +2741,16 @@ mod tests {
         let tracker = ActivityTrackerHandle::initialize(&directory.path);
         let cache = ProbeCache::default();
         let cache_now = Instant::now();
-        let activity_now = epoch_ms(SystemTime::now());
+        let start = SystemTime::now();
+        let activity_now = epoch_ms(start);
+        let mut activity = LiveActivity::default();
+        let mut observe = |ms, snapshot: &ProbeSnapshot| {
+            let delta = Duration::from_millis(ms);
+            activity.observe(&tracker, delta, start + delta, snapshot);
+        };
 
         let pending = cache.snapshot();
-        observe_activity_snapshot(&tracker, activity_now, &pending);
+        observe(0, &pending);
         let pending_summary = tracker
             .snapshot(activity_now)
             .data
@@ -2646,7 +2760,7 @@ mod tests {
 
         cache.update_idle_for_test(Err("actual idle failure".into()), cache_now);
         let failed = cache.snapshot();
-        observe_activity_snapshot(&tracker, activity_now + 1, &failed);
+        observe(1, &failed);
         let failed_summary = tracker
             .snapshot(activity_now + 1)
             .data
@@ -2656,7 +2770,7 @@ mod tests {
 
         cache.update_idle_for_test(Ok(0), cache_now);
         let available = cache.snapshot();
-        observe_activity_snapshot(&tracker, activity_now + 2, &available);
+        observe(2, &available);
         let available_summary = tracker
             .snapshot(activity_now + 2)
             .data
@@ -3118,8 +3232,14 @@ mod tests {
         fs::remove_file(directory.settings_path()).unwrap();
         fs::create_dir(directory.settings_path()).unwrap();
 
-        assert!(manager.pause_for(PAUSE_DURATION).is_err());
+        let mut timer = ReminderTimer::new(Duration::ZERO, settings(1, 20), UNIX_EPOCH);
+        let now = Duration::from_secs(45);
+        let before = timer.tray_snapshot(now, UNIX_EPOCH, 0, false);
+        assert!(
+            start_bounded_pause(&mut timer, now, || manager.pause_for(PAUSE_DURATION)).is_err()
+        );
         assert_eq!(manager.snapshot().pause_until, None);
+        assert_eq!(timer.tray_snapshot(now, UNIX_EPOCH, 0, false), before);
     }
 
     #[test]
@@ -3404,17 +3524,17 @@ mod tests {
         let mut timer = ReminderTimer::new(Duration::ZERO, settings(20, 20), UNIX_EPOCH);
         let changed_at = Duration::from_secs(10 * 60);
         let before = timer.tray_snapshot(changed_at, UNIX_EPOCH, 0, false);
-        let current_cue_attempt = Some(before.state_revision);
-        let current_cue_revision = Some(before.state_revision);
         let synchronization = ReminderControlRequest {
+            queued_at: Instant::now(),
             attempt_id: 0,
             command: ReminderControlCommand::SynchronizeSettings,
             response: None,
         };
 
-        assert!(!synchronization.cancels_pre_break_cue());
-        assert_eq!(current_cue_attempt, Some(before.state_revision));
-        assert_eq!(current_cue_revision, Some(before.state_revision));
+        assert!(!synchronization
+            .command_at(synchronization.queued_at + REMINDER_CONTROL_TIMEOUT)
+            .unwrap()
+            .cancels_cue_preview());
 
         timer.apply_settings(
             settings(20, 20).with_pre_break_cue_enabled(false),
@@ -3425,36 +3545,70 @@ mod tests {
         let after = timer.tray_snapshot(changed_at, UNIX_EPOCH, 1, false);
         assert_eq!(after.remaining_milliseconds, before.remaining_milliseconds);
         assert_eq!(after.state_revision, before.state_revision);
-        assert_eq!(current_cue_attempt, Some(after.state_revision));
-        assert_eq!(current_cue_revision, Some(after.state_revision));
         assert!(!timer.settings.pre_break_cue_enabled);
     }
 
     #[test]
-    fn timing_action_requests_cancel_the_current_cue() {
+    fn expired_actions_are_rejected_before_cue_cancellation_or_timer_changes() {
+        let tray = TrayStatus::default();
+        tray.publish(ReminderTimer::with_defaults(Duration::ZERO).tray_snapshot(
+            Duration::ZERO,
+            UNIX_EPOCH,
+            0,
+            false,
+        ));
+        let (control, receiver) = ReminderControl::channel(tray);
+        for action in [
+            ReminderAction::Pause,
+            ReminderAction::TakeBreakNow,
+            ReminderAction::SkipCue(7),
+        ] {
+            control.dispatch(action).unwrap();
+            let request = receiver.try_recv().unwrap();
+            let expiry = request.queued_at + REMINDER_CONTROL_TIMEOUT;
+            assert!(request
+                .command_at(expiry - Duration::from_millis(1))
+                .is_ok());
+            assert!(request.command_at(expiry).is_err());
+        }
+    }
+
+    #[test]
+    fn timing_action_requests_cancel_cue_previews() {
         for action in [
             ReminderAction::Pause,
             ReminderAction::Resume,
             ReminderAction::TakeBreakNow,
         ] {
             let request = ReminderControlRequest {
+                queued_at: Instant::now(),
                 attempt_id: 1,
                 command: ReminderControlCommand::Action(action),
                 response: None,
             };
-            assert!(request.cancels_pre_break_cue(), "{action:?}");
+            assert!(
+                request
+                    .command_at(request.queued_at)
+                    .unwrap()
+                    .cancels_cue_preview(),
+                "{action:?}"
+            );
         }
     }
 
     #[test]
     fn a_skip_request_keeps_the_current_cue_for_scheduler_authorization() {
         let request = ReminderControlRequest {
+            queued_at: Instant::now(),
             attempt_id: 1,
             command: ReminderControlCommand::Action(ReminderAction::SkipCue(7)),
             response: None,
         };
 
-        assert!(!request.cancels_pre_break_cue());
+        assert!(!request
+            .command_at(request.queued_at)
+            .unwrap()
+            .cancels_cue_preview());
     }
 
     #[test]
@@ -3628,9 +3782,48 @@ mod tests {
         resume_from_pause(&mut timer, Duration::from_secs(120), UNIX_EPOCH, || Ok(())).unwrap();
         assert_eq!(timer.phase, ReminderPhase::Working);
 
-        start_manual_break(&mut timer, Duration::from_secs(180), |_| Ok(())).unwrap();
+        start_manual_break(&mut timer, |_| Ok(Duration::from_secs(180))).unwrap();
         assert_eq!(timer.phase, ReminderPhase::Break);
         assert_eq!(timer.state_revision, 3);
+    }
+
+    #[test]
+    fn slow_overlay_startup_does_not_consume_manual_or_scheduled_breaks() {
+        for scheduled in [false, true] {
+            let mut timer = ReminderTimer::new(Duration::ZERO, settings(1, 3), UNIX_EPOCH);
+            let requested = Duration::from_secs(60);
+            let visible = requested + Duration::from_millis(3500);
+            let present = |duration| {
+                assert_eq!(duration, Duration::from_secs(3));
+                Ok(visible)
+            };
+            if scheduled {
+                assert_eq!(
+                    timer.tick(requested, UNIX_EPOCH),
+                    Some(ReminderTransition::StartBreak)
+                );
+                assert_eq!(
+                    present_scheduled_break(&mut timer, BreakPresentation::Show, present),
+                    Some(BreakPresentation::Show)
+                );
+            } else {
+                start_manual_break(&mut timer, present).unwrap();
+            }
+            assert_eq!(
+                timer
+                    .tray_snapshot(visible, UNIX_EPOCH, 0, true)
+                    .remaining_milliseconds,
+                Some(3000)
+            );
+            assert_eq!(
+                timer.tick(visible + Duration::from_millis(2999), UNIX_EPOCH),
+                None
+            );
+            assert_eq!(
+                timer.tick(visible + Duration::from_secs(3), UNIX_EPOCH),
+                Some(ReminderTransition::EndBreak)
+            );
+        }
     }
 
     #[test]
@@ -3669,7 +3862,7 @@ mod tests {
         let mut timer = ReminderTimer::new(Duration::ZERO, settings(20, 8), UNIX_EPOCH);
         let before = timer.tray_snapshot(Duration::from_secs(5 * 60), UNIX_EPOCH, 0, false);
 
-        let result = start_manual_break(&mut timer, Duration::from_secs(5 * 60), |duration| {
+        let result = start_manual_break(&mut timer, |duration| {
             assert_eq!(duration, Duration::from_secs(8));
             Err("monitor enumeration failed".into())
         });
@@ -3689,7 +3882,7 @@ mod tests {
         assert!(timer.take_break_now(Duration::from_secs(60)));
         let before = timer.tray_snapshot(Duration::from_secs(61), UNIX_EPOCH, 0, true);
 
-        start_manual_break(&mut timer, Duration::from_secs(62), |_| {
+        start_manual_break(&mut timer, |_| {
             panic!("an active break must not create another overlay run")
         })
         .unwrap();
@@ -3872,6 +4065,29 @@ mod tests {
     }
 
     #[test]
+    fn startup_does_not_subtract_setup_time_twice_from_a_restored_pause() {
+        let changed_at = Instant::now();
+        let initial = ReminderSettingsSnapshot {
+            settings: settings(1, 20),
+            revision: 0,
+            changed_at,
+            pause_until: Some(UNIX_EPOCH + Duration::from_secs(5)),
+        };
+        let observed_at = changed_at + Duration::from_secs(3);
+        let wall = UNIX_EPOCH + Duration::from_secs(3);
+        let (origin, mut runtime, snapshot) =
+            ReminderScheduler::initial_state(Some(initial), observed_at, wall);
+        let now = observed_at.duration_since(origin);
+        assert_eq!(snapshot.pause_expires_in_milliseconds, Some(2_000));
+        assert_eq!(runtime.tick(now, wall), None);
+        assert_eq!(runtime.tick(now + Duration::from_millis(1999), wall), None);
+        assert_eq!(
+            runtime.tick(now + Duration::from_secs(2), wall),
+            Some(ReminderTransition::ResumeWorking)
+        );
+    }
+
+    #[test]
     fn a_restored_pause_uses_only_monotonic_elapsed_time_after_startup() {
         let mut timer = ReminderTimer::new_paused(
             Duration::from_secs(100),
@@ -3960,38 +4176,65 @@ mod tests {
         ProbeSnapshot::available(idle_seconds, active_window_fullscreen)
     }
 
-    fn no_history() -> Option<ActivityPresentationContext> {
-        None
-    }
-
-    fn long_active_context() -> Option<ActivityPresentationContext> {
-        Some(ActivityPresentationContext {
-            history_available: true,
-            continuous_active_seconds: LONG_ACTIVE_SECONDS,
-            recent_afk_seconds: 0,
-        })
-    }
-
-    fn long_afk_context() -> Option<ActivityPresentationContext> {
-        Some(ActivityPresentationContext {
-            history_available: true,
-            continuous_active_seconds: 0,
-            recent_afk_seconds: LONG_AFK_SECONDS,
-        })
-    }
-
     #[test]
     fn configured_break_duration_controls_idle_suppression() {
         let idle = probes(8, false);
 
         assert_eq!(
-            break_presentation(&idle, Duration::from_secs(8), no_history()),
+            break_presentation(&idle, Duration::from_secs(8), Duration::ZERO),
             BreakPresentation::NaturalIdle
         );
         assert_eq!(
-            break_presentation(&idle, Duration::from_secs(20), no_history()),
+            break_presentation(&idle, Duration::from_secs(20), Duration::ZERO),
             BreakPresentation::Show
         );
+    }
+
+    #[test]
+    fn storage_health_does_not_change_a_due_break_or_the_next_deadline() {
+        for invalid in [false, true] {
+            let directory = TestDirectory::new();
+            if invalid {
+                fs::write(directory.path.join("activity-history.json"), b"{broken").unwrap();
+            }
+            let tracker = ActivityTrackerHandle::initialize(&directory.path);
+            let mut activity = LiveActivity::default();
+            let start = SystemTime::now();
+            let mut timer = ReminderTimer::new(Duration::ZERO, settings(30, 20), start);
+            let due = Duration::from_secs(1800);
+            for second in 0..=due.as_secs() {
+                let now = Duration::from_secs(second);
+                activity.observe(
+                    &tracker,
+                    now,
+                    start + now,
+                    &probes(second.saturating_sub(1780), false),
+                );
+            }
+            assert_eq!(
+                tracker.snapshot(epoch_ms(start + due)).data.is_none(),
+                invalid
+            );
+            assert_eq!(
+                timer.tick(due, start + due),
+                Some(ReminderTransition::StartBreak)
+            );
+            let decision = break_presentation(
+                &probes(20, false),
+                timer.break_duration(),
+                activity.active_for(),
+            );
+            if decision == BreakPresentation::NaturalIdle {
+                assert!(timer.credit_natural_break(due, start + due));
+            }
+            let end = due + timer.break_duration();
+            timer.tick(end, start + end);
+            let next = timer.tray_snapshot(end, start + end, 0, false);
+            assert_eq!(
+                (decision, next.remaining_milliseconds),
+                (BreakPresentation::Show, Some(1_800_000))
+            );
+        }
     }
 
     #[test]
@@ -4004,40 +4247,25 @@ mod tests {
         let pending = ProbeSnapshot::pending();
 
         assert_eq!(
-            break_presentation(&active, break_duration, no_history()),
+            break_presentation(&active, break_duration, Duration::ZERO),
             BreakPresentation::Show
         );
         assert_eq!(
-            break_presentation(&idle, break_duration, no_history()),
+            break_presentation(&idle, break_duration, Duration::ZERO),
             BreakPresentation::NaturalIdle
         );
         assert_eq!(
-            break_presentation(&fullscreen, break_duration, no_history()),
+            break_presentation(&fullscreen, break_duration, Duration::ZERO),
             BreakPresentation::SuppressFullscreen
         );
         assert_eq!(
-            break_presentation(&failed, break_duration, no_history()),
+            break_presentation(&failed, break_duration, Duration::ZERO),
             BreakPresentation::Show
         );
         assert_eq!(
-            break_presentation(&pending, break_duration, no_history()),
+            break_presentation(&pending, break_duration, Duration::ZERO),
             BreakPresentation::Show
         );
-
-        // Pure timer advancement has no probe input. Natural-break credit is a
-        // separate scheduler step after StartBreak, not inside tick().
-        for probes in [&active, &idle, &fullscreen, &failed, &pending] {
-            let mut timer = ReminderTimer::new(Duration::ZERO, settings(1, 3), UNIX_EPOCH);
-            let _ = break_presentation(probes, Duration::from_secs(3), no_history());
-            assert_eq!(
-                timer.tick(Duration::from_secs(60), UNIX_EPOCH),
-                Some(ReminderTransition::StartBreak)
-            );
-            assert_eq!(
-                timer.tick(Duration::from_secs(63), UNIX_EPOCH),
-                Some(ReminderTransition::EndBreak)
-            );
-        }
     }
 
     #[test]
@@ -4076,7 +4304,7 @@ mod tests {
 
         for snapshot in [&pending, &failed] {
             assert_eq!(
-                break_presentation(snapshot, Duration::from_secs(20), no_history()),
+                break_presentation(snapshot, Duration::from_secs(20), Duration::ZERO),
                 BreakPresentation::Show
             );
         }
@@ -4086,29 +4314,22 @@ mod tests {
     fn long_active_requires_real_afk_for_natural_credit() {
         let break_duration = Duration::from_secs(20);
         let micro_idle = probes(20, false);
-        let real_afk = probes(LONG_AFK_SECONDS, false);
+        let real_afk = probes(AFK_THRESHOLD_SECONDS, false);
         assert_eq!(
-            break_presentation(&micro_idle, break_duration, long_active_context()),
+            break_presentation(
+                &micro_idle,
+                break_duration,
+                Duration::from_secs(DEEP_BLOCK_MIN_SECONDS)
+            ),
             BreakPresentation::Show
         );
         assert_eq!(
-            break_presentation(&real_afk, break_duration, long_active_context()),
+            break_presentation(
+                &real_afk,
+                break_duration,
+                Duration::from_secs(DEEP_BLOCK_MIN_SECONDS)
+            ),
             BreakPresentation::NaturalIdle
-        );
-    }
-
-    #[test]
-    fn long_afk_prefers_natural_when_still_idle() {
-        let break_duration = Duration::from_secs(20);
-        let still_idle = probes(20, false);
-        let typing = probes(0, false);
-        assert_eq!(
-            break_presentation(&still_idle, break_duration, long_afk_context()),
-            BreakPresentation::NaturalIdle
-        );
-        assert_eq!(
-            break_presentation(&typing, break_duration, long_afk_context()),
-            BreakPresentation::Show
         );
     }
 
@@ -4116,24 +4337,73 @@ mod tests {
     fn fullscreen_wins_over_long_active_adaptation() {
         let probes = probes(0, true);
         assert_eq!(
-            break_presentation(&probes, Duration::from_secs(20), long_active_context()),
+            break_presentation(
+                &probes,
+                Duration::from_secs(20),
+                Duration::from_secs(DEEP_BLOCK_MIN_SECONDS)
+            ),
             BreakPresentation::SuppressFullscreen
         );
     }
 
     #[test]
-    fn empty_history_uses_legacy_idle_rules() {
-        let break_duration = Duration::from_secs(20);
-        let idle = probes(20, false);
-        let empty = Some(ActivityPresentationContext {
-            history_available: false,
-            continuous_active_seconds: LONG_ACTIVE_SECONDS,
-            recent_afk_seconds: LONG_AFK_SECONDS,
-        });
-        assert_eq!(
-            break_presentation(&idle, break_duration, empty),
-            BreakPresentation::NaturalIdle
-        );
+    fn restored_history_and_failed_probes_do_not_extend_live_activity() {
+        let directory = TestDirectory::new();
+        let tracker = ActivityTrackerHandle::initialize(&directory.path);
+        let start = SystemTime::now() - Duration::from_secs(10);
+        let mut activity = LiveActivity::default();
+        let active = probes(0, false);
+        let second = Duration::from_secs(1);
+        activity.observe(&tracker, Duration::ZERO, start, &active);
+        activity.observe(&tracker, second, start + second, &active);
+        assert_eq!(activity.active_for(), second);
+        tracker.shutdown();
+
+        let restored = ActivityTrackerHandle::initialize(&directory.path);
+        let now = start + 2 * second;
+        let history = restored.snapshot(epoch_ms(now)).data.unwrap();
+        assert_eq!(history.active_seconds, 1);
+        let mut live = LiveActivity::default();
+        live.observe(&restored, Duration::ZERO, now, &active);
+        assert_eq!(live.active_for(), Duration::ZERO);
+        live.observe(&restored, second, now + second, &active);
+        assert_eq!(live.active_for(), second);
+        let failed = ProbeSnapshot::failed("idle failed", "fullscreen failed");
+        live.observe(&restored, 2 * second, now + 2 * second, &failed);
+        assert_eq!(live.active_for(), Duration::ZERO);
+        live.observe(&restored, 3 * second, now + 3 * second, &active);
+        assert_eq!(live.active_for(), Duration::ZERO);
+    }
+
+    #[test]
+    fn live_activity_restarts_after_afk_probe_loss_or_a_stall() {
+        let directory = TestDirectory::new();
+        let tracker = ActivityTrackerHandle::initialize(&directory.path);
+        let start = SystemTime::now();
+        for (second, interrupt) in [
+            (2, probes(AFK_THRESHOLD_SECONDS, false)),
+            (2, ProbeSnapshot::failed("idle failed", "fullscreen failed")),
+            (2, ProbeSnapshot::pending()),
+            (10, probes(0, false)),
+        ] {
+            let mut activity = LiveActivity::default();
+            for (t, reading) in [
+                (0, probes(0, false)),
+                (1, probes(0, false)),
+                (second, interrupt),
+            ] {
+                let now = Duration::from_secs(t);
+                activity.observe(&tracker, now, start + now, &reading);
+                assert_eq!(
+                    activity.active_for(),
+                    if t == 1 {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::ZERO
+                    }
+                );
+            }
+        }
     }
 
     #[test]
@@ -4176,7 +4446,7 @@ mod tests {
         // otherwise natural-credit.
         let both = probes(30, true);
         assert_eq!(
-            break_presentation(&both, Duration::from_secs(20), no_history()),
+            break_presentation(&both, Duration::from_secs(20), Duration::ZERO),
             BreakPresentation::SuppressFullscreen
         );
     }

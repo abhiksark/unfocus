@@ -1,4 +1,13 @@
+// src/lib/diagnostics.test.ts
 import { describe, expect, test } from "bun:test";
+import { render } from "svelte/server";
+import type { BreakSummary } from "./break-summary";
+import type { ReminderSettingsView } from "./reminder-settings";
+import type { TodayActivity } from "./today-activity";
+import { initialDeveloperCuePreviewState } from "./developer-cue-preview";
+import { initialReflectionResource } from "./reflection-resource";
+import { refreshLoading } from "./refresh-state";
+import { matchingText } from "./test-render";
 import {
   diagnosticsHealth,
   diagnosticsHealthLabel,
@@ -30,7 +39,48 @@ const report: DiagnosticsReport = {
   }
 };
 
+const { default: DeveloperDashboard } = await import("./DeveloperDashboard.svelte");
+
+function probeCaptions(report: DiagnosticsReport) {
+  const noop = () => {};
+  const { body } = render(DeveloperDashboard, {
+    props: {
+      report, activityResource: initialReflectionResource<TodayActivity>(),
+      breakResource: initialReflectionResource<BreakSummary>(),
+      diagnosticsError: null, diagnosticsCurrentSuccessful: true, overlayError: null,
+      reminderStatus: null, reminderStatusError: null, reminderActionError: null,
+      reminderActionPending: null, reminderActionResult: null, refreshing: false,
+      overlayRunning: false, cuePreviewState: initialDeveloperCuePreviewState(), cuePreviewError: null,
+      workMinutesInput: "20", breakSecondsInput: "20", savedSettings: null,
+      settingsStorageHealth: null, settingsSnapshotRefresh: refreshLoading<ReminderSettingsView>(),
+      settingsRecoveryPending: null, settingsOperationPending: null, settingsRecoveryError: false,
+      settingsLoading: false, settingsSaving: false,
+      settingsValidation: { settings: null, workMinutesError: null, breakSecondsError: null },
+      workMinutesError: null, breakSecondsError: null, settingsError: null, settingsResult: null,
+      onReturnToConsumerMode: noop, onRefresh: noop, onPauseAction: noop, onTakeBreak: noop,
+      onPreview: noop, onCuePreview: noop, onCloseCuePreview: noop,
+      onWorkMinutesInput: noop, onBreakSecondsInput: noop, onSaveSettings: noop,
+      onResetSettings: noop, onRetrySettings: noop
+    }
+  });
+  return matchingText(body, 'section[aria-label="Platform probe summary"] article small').slice(2, 4);
+}
+
 describe("diagnostics presentation", () => {
+  test("attributes live readings to the reported backend and preserves probe failures", () => {
+    expect(probeCaptions({ ...report, operatingSystem: "windows", probeBackend: { kind: "win32" } }))
+      .toEqual(["Win32 last input", "Win32 foreground window"]);
+    expect(probeCaptions({ ...report, sessionType: "wayland",
+      probeBackend: { kind: "sway", version: "1.11", candidate: true } }))
+      .toEqual(["Wayland idle notifier", "Sway window tree"]);
+    expect(probeCaptions({ ...report, probeBackend: { kind: "quartz" } }))
+      .toEqual(["Quartz event source", "Quartz window list"]);
+    expect(probeCaptions(report)).toEqual(["XScreenSaver extension", "EWMH window state"]);
+    expect(probeCaptions({ ...report, idleStatus: "pending", fullscreenStatus: "failed",
+      fullscreenError: "No active window" }))
+      .toEqual(["Waiting for the first probe reading", "No active window"]);
+  });
+
   test("treats pending probe diagnostics as startup state rather than failure", () => {
     const pending: DiagnosticsReport = {
       ...report,
@@ -90,14 +140,14 @@ describe("diagnostics presentation", () => {
         operatingSystem: "windows",
         sessionType: null,
         probeBackend: { kind: "unsupported" }
-      })
+      }).name
     ).toBe("windows (unsupported)");
     expect(
       probeBackend({
         ...report,
         sessionType: "wayland",
         probeBackend: { kind: "unsupported" }
-      })
+      }).name
     ).toBe("wayland (unsupported)");
   });
 
@@ -108,7 +158,7 @@ describe("diagnostics presentation", () => {
         sessionType: "wayland",
         desktop: "sway",
         probeBackend: { kind: "sway", version: "1.11", candidate: true }
-      })
+      }).name
     ).toBe("Sway 1.11 (candidate)");
   });
 
@@ -119,7 +169,7 @@ describe("diagnostics presentation", () => {
         operatingSystem: "windows",
         sessionType: "win32",
         probeBackend: { kind: "win32" }
-      })
+      }).name
     ).toBe("Win32");
   });
 

@@ -284,8 +284,18 @@ pub fn run() {
             set_pre_break_cue_interactive,
             open_author_website
         ])
-        .run(context)
-        .expect("error while running Unfocus");
+        .build(context)
+        .expect("error while building Unfocus")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(ledger) = app.try_state::<BreakLedgerHandle>() {
+                    ledger.shutdown();
+                }
+                if let Some(activity) = app.try_state::<ActivityTrackerHandle>() {
+                    activity.shutdown();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

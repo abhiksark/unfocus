@@ -1,6 +1,7 @@
+// src-tauri/src/overlay/labels.rs
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 static OVERLAY_RUN_ID: AtomicU64 = AtomicU64::new(1);
@@ -48,8 +49,14 @@ fn overlay_deadline_ms_from(now_ms: u64, duration_seconds: u64) -> Result<u64, S
         .ok_or_else(|| "overlay deadline exceeds JavaScript's safe-integer range".to_owned())
 }
 
-pub(super) fn overlay_deadline_ms(duration_seconds: u64) -> Result<u64, String> {
-    overlay_deadline_ms_from(unix_timestamp_ms(), duration_seconds)
+/// Labels are immutable. Reserve the readiness budget for a common fallback
+/// deadline. Native ticks take over as soon as every window is visible.
+pub(super) fn overlay_deadline_ms(duration_seconds: u64, startup: Duration) -> Result<u64, String> {
+    let budget_ms = u64::try_from(startup.as_millis()).unwrap_or(u64::MAX);
+    overlay_deadline_ms_from(
+        unix_timestamp_ms().saturating_add(budget_ms),
+        duration_seconds,
+    )
 }
 
 pub(super) fn overlay_label(

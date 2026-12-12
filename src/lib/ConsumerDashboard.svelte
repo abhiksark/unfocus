@@ -12,7 +12,6 @@
     type ConsumerWarning
   } from "$lib/consumer-dashboard";
   import { gridPreview } from "$lib/break-grid";
-  import { DASHBOARD_REMINDER_ACTIONS_LABEL } from "$lib/dashboard-a11y";
   import {
     MAX_BREAK_SECONDS,
     MAX_WORK_MINUTES,
@@ -356,7 +355,7 @@
     </div>
 
     {#if hasReminderActions}
-      <section class="cta" aria-label={DASHBOARD_REMINDER_ACTIONS_LABEL}>
+      <section class="cta" aria-label="Reminder actions">
         {#if presentation.showTakeBreak}
           <button
             class="btn-primary"

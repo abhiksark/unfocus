@@ -1,8 +1,10 @@
+// src/lib/reminder-status.test.ts
 import { describe, expect, test } from "bun:test";
 import {
   createReminderOperationGate,
   developerOverlayTestLabel,
   pauseActionCommand,
+  reminderActionConfirmation,
   reminderCapabilityAvailable,
   reminderPreviewLabel,
   type ReminderCapability,
@@ -84,6 +86,25 @@ describe("reminder operation serialization", () => {
 });
 
 describe("reminder controls", () => {
+  test.each([
+    ["pause_reminders", "paused", false, "Reminders paused."],
+    ["resume_reminders", "working", false, "Reminders resumed."],
+    ["take_break_now", "break", true, "Break started."]
+  ] as const)("confirms %s only from the resulting native state", (command, phase, overlayActive, message) => {
+    const response = { ...healthyStatus, phase, overlayActive };
+    expect(reminderActionConfirmation(command, response)).toBe(message);
+    for (const actual of ["working", "paused", "break", "stopped", "unavailable"] as const) {
+      if (actual !== phase) {
+        expect(reminderActionConfirmation(command, { ...response, phase: actual })).toBeNull();
+      }
+    }
+    expect(reminderActionConfirmation(command, { ...response, actionError: "timeout" })).toBeNull();
+  });
+
+  test("a silent scheduled break cannot confirm a manual overlay", () => {
+    expect(reminderActionConfirmation("take_break_now", { ...healthyStatus, phase: "break" })).toBeNull();
+  });
+
   test("dispatches only the native action represented by the shared status", () => {
     expect(pauseActionCommand({ pauseAction: "pause" })).toBe("pause_reminders");
     expect(pauseActionCommand({ pauseAction: "resume" })).toBe("resume_reminders");

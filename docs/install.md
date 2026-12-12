@@ -783,6 +783,12 @@ Files written there include:
 | `activity-history.json` | Hot local presence / AFK segments for the last 24 hours, feeding **Your day** |
 | `activity-archive-<key>.json` | Older presence / AFK segments in fixed 30-day epoch chunks, kept at least 90 days |
 | `break-events.json` | Local break outcome ledger, kept at least 90 days |
+| `break-events-journal.json` | Up to 128 recent break outcomes awaiting a merge into the ledger |
+
+Keep both break files together when backing up or restoring your data. Unfocus
+merges the journal into the ledger when it reaches 128 outcomes or when a new
+outcome arrives at least 24 hours after the first pending one. Older versions
+can read the ledger but miss outcomes that are still in the journal.
 
 `activity-archive-<key>.json` files hold the same presence-only data as
 `activity-history.json` (no keylogging, window titles, or telemetry), just
