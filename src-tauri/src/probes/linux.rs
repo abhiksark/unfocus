@@ -74,6 +74,19 @@ pub(super) fn validate_property(
     Ok(())
 }
 
+/// Parse X11 `WM_CLASS` (`"instance\0Class\0"`), preferring the class token
+/// then falling back to the instance token, sanitized for in-memory display.
+fn parse_x11_wm_class(bytes: &[u8]) -> Option<String> {
+    let mut parts = bytes.split(|&byte| byte == 0);
+    let instance = parts
+        .next()
+        .and_then(|raw| super::sanitize_app_name(&String::from_utf8_lossy(raw)));
+    let class = parts
+        .next()
+        .and_then(|raw| super::sanitize_app_name(&String::from_utf8_lossy(raw)));
+    class.or(instance)
+}
+
 #[cfg(target_os = "linux")]
 fn connect() -> Result<(RustConnection, usize), String> {
     validate_spike_probe_override(std::env::var(SPIKE_FORCE_PROBE_FAILURE).ok().as_deref())?;
@@ -326,10 +339,28 @@ fn x11_active_window_focus() -> Result<Option<FocusTarget>, String> {
 
     let is_unfocus =
         x11_window_pid(&connection, active_window).is_some_and(|pid| pid == std::process::id());
+    let app_name = x11_window_app_name(&connection, active_window);
     Ok(Some(FocusTarget {
         id: u64::from(active_window),
         is_unfocus,
+        app_name,
     }))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_app_name(connection: &RustConnection, window: Window) -> Option<String> {
+    let reply = connection
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.type_ != u32::from(AtomEnum::STRING) || reply.format != 8 {
+        return None;
+    }
+    if reply.value.len() != usize::try_from(reply.value_len).unwrap_or(usize::MAX) {
+        return None;
+    }
+    parse_x11_wm_class(&reply.value)
 }
 
 #[cfg(target_os = "linux")]
@@ -372,5 +403,21 @@ mod tests {
         assert!(validate_property("property", 4, 4, 8, 2, 8, 0).is_err());
         assert!(validate_property("property", 4, 4, 32, 2, 4, 0).is_err());
         assert!(validate_property("property", 4, 4, 32, 2, 8, 4).is_err());
+    }
+
+    #[test]
+    fn x11_wm_class_prefers_class_token_and_sanitizes() {
+        assert_eq!(parse_x11_wm_class(b"code\0Code\0"), Some("Code".to_owned()));
+        assert_eq!(parse_x11_wm_class(b"kitty\0\0"), Some("kitty".to_owned()));
+        assert_eq!(
+            parse_x11_wm_class(b"\0  Visual\x07 Studio\nCode  \0"),
+            Some("Visual Studio Code".to_owned())
+        );
+        assert_eq!(
+            parse_x11_wm_class(b"kitty\0  \x07\n \0"),
+            Some("kitty".to_owned())
+        );
+        assert_eq!(parse_x11_wm_class(b"\0\0"), None);
+        assert_eq!(parse_x11_wm_class(b""), None);
     }
 }

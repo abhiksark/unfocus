@@ -120,6 +120,7 @@ fn focus_target_from_hwnd_and_pid(
     Some(FocusTarget {
         id: hwnd_raw as u64,
         is_unfocus: owner_pid != 0 && owner_pid == self_pid,
+        app_name: None,
     })
 }
 
@@ -330,9 +331,11 @@ mod tests {
         let external = focus_target_from_hwnd_and_pid(0x1024, 123, 456).expect("valid hwnd");
         assert_eq!(external.id, 0x1024);
         assert!(!external.is_unfocus);
+        assert_eq!(external.app_name, None);
 
         let own = focus_target_from_hwnd_and_pid(0x2048, 456, 456).expect("valid self hwnd");
         assert_eq!(own.id, 0x2048);
         assert!(own.is_unfocus);
+        assert_eq!(own.app_name, None);
     }
 }

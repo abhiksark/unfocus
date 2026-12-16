@@ -28,15 +28,62 @@ pub(crate) enum ProbeReading<T> {
     Failed(String),
 }
 
-/// Opaque OS-level focus identity for transition detection only.
+/// Opaque OS-level focus identity for transition detection and ephemeral display.
 ///
-/// Never stores window titles, application names, or URLs. `is_unfocus` marks
-/// windows belonging to this Unfocus process so overlays, cues, and the tray
-/// panel do not inflate user focus-switch counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Never persists window titles, application names, or URLs to disk; `app_name`
+/// holds only a sanitized in-memory application name (for example macOS
+/// `kCGWindowOwnerName` or Linux X11 `WM_CLASS`). `is_unfocus` marks windows
+/// belonging to this Unfocus process so overlays, cues, and the tray panel do
+/// not inflate user focus-switch counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FocusTarget {
     pub(crate) id: u64,
     pub(crate) is_unfocus: bool,
+    pub(crate) app_name: Option<String>,
+}
+
+const MAX_APP_NAME_CHARS: usize = 48;
+
+/// Sanitize an ephemeral OS-reported application name for in-memory UI display.
+///
+/// Preserves whitespace separators while stripping non-whitespace control
+/// characters, collapses internal whitespace runs to single ASCII spaces, trims
+/// outer whitespace, and truncates to 48 Unicode scalar values.
+pub(crate) fn sanitize_app_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut pending_space = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            if char_count + 1 >= MAX_APP_NAME_CHARS {
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+            pending_space = false;
+        }
+        if char_count >= MAX_APP_NAME_CHARS {
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -373,10 +420,11 @@ mod tests {
         let target = FocusTarget {
             id: 42,
             is_unfocus: false,
+            app_name: Some("Code".to_owned()),
         };
         cache.update_idle(Ok(7), updated_at);
         cache.update_fullscreen(Ok(true), updated_at);
-        cache.update_focus(Ok(Some(target)), updated_at);
+        cache.update_focus(Ok(Some(target.clone())), updated_at);
         let fresh = cache.snapshot_at(updated_at + PROBE_STALE_AFTER);
         assert_eq!(fresh.idle_seconds, ProbeReading::Available(7));
         assert_eq!(
@@ -385,8 +433,9 @@ mod tests {
         );
         assert_eq!(
             fresh.active_window_focus,
-            ProbeReading::Available(Some(target))
+            ProbeReading::Available(Some(target.clone()))
         );
+        assert_eq!(target.app_name.as_deref(), Some("Code"));
 
         let stale = cache.snapshot_at(updated_at + PROBE_STALE_AFTER + Duration::from_millis(1));
         assert_eq!(
@@ -461,5 +510,33 @@ mod tests {
         assert!(unavailable);
         log_probe_transition("test", &Ok(()), &mut unavailable);
         assert!(!unavailable);
+    }
+
+    #[test]
+    fn sanitize_app_name_strips_control_chars_and_bounds_length() {
+        assert_eq!(sanitize_app_name("  \0\n\t "), None);
+        assert_eq!(
+            sanitize_app_name("  Visual\x07 Studio\nCode  "),
+            Some("Visual Studio Code".to_owned())
+        );
+        assert_eq!(
+            sanitize_app_name("\u{001b}Safari\u{007f}"),
+            Some("Safari".to_owned())
+        );
+        let long = "A".repeat(80);
+        assert_eq!(
+            sanitize_app_name(&long).as_deref(),
+            Some(&"A".repeat(48)[..])
+        );
+        let boundary = format!("{} B", "A".repeat(47));
+        assert_eq!(
+            sanitize_app_name(&boundary).as_deref(),
+            Some(&"A".repeat(47)[..])
+        );
+        let utf8_long = "é".repeat(60);
+        assert_eq!(
+            sanitize_app_name(&utf8_long).as_deref(),
+            Some(&"é".repeat(48)[..])
+        );
     }
 }

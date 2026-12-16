@@ -639,6 +639,7 @@ mod tests {
         Some(Some(FocusTarget {
             id,
             is_unfocus: false,
+            app_name: None,
         }))
     }
 
@@ -646,6 +647,7 @@ mod tests {
         Some(Some(FocusTarget {
             id,
             is_unfocus: true,
+            app_name: None,
         }))
     }
 

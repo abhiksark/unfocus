@@ -500,6 +500,7 @@ mod runtime {
         Ok(Some(super::super::FocusTarget {
             id: focus_id,
             is_unfocus: false,
+            app_name: None,
         }))
     }
 

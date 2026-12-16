@@ -2371,7 +2371,7 @@ fn observe_focus_snapshot(focus_switches: &FocusSwitchHandle, now_ms: u64, probe
     match &probes.active_window_focus {
         ProbeReading::Pending => {}
         ProbeReading::Available(target) => {
-            focus_switches.observe(now_ms, Some(*target), idle);
+            focus_switches.observe(now_ms, Some(target.clone()), idle);
         }
         ProbeReading::Failed(_) => {
             focus_switches.observe(now_ms, None, idle);
