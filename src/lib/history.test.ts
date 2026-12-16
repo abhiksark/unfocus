@@ -1044,4 +1044,104 @@ describe("HistoryView decluttered copy and geometric SVGs", () => {
     expect(hourInstructionsPresent).toBe(true);
     expect(hourReadoutHasNoElse).toBe(true);
   });
+
+  test("wraps #history-back-button label in <span>Dashboard</span> with underline affordance on .history-back span", async () => {
+    const source = await Bun.file(new URL("./HistoryView.svelte", import.meta.url)).text();
+    const compiled = compile(source, {
+      filename: "src/lib/HistoryView.svelte",
+      generate: false,
+      modernAst: true
+    });
+    expect(compiled.warnings).toEqual([]);
+
+    let backButtonDirectText = null as string | null;
+    let backButtonSpanText = null as string | null;
+    let backButtonElementChildren = [] as string[];
+
+    function visitTemplate(value: unknown) {
+      if (Array.isArray(value)) {
+        for (const item of value) visitTemplate(item);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+
+      if ((value as { type?: string }).type === "RegularElement") {
+        const element = value as AST.RegularElement;
+        if (staticAttribute(element, "id") === "history-back-button") {
+          backButtonDirectText = element.fragment.nodes
+            .filter((node): node is AST.Text => node.type === "Text")
+            .map((node) => node.data.trim())
+            .filter(Boolean)
+            .join(" ");
+          const childElements = element.fragment.nodes.filter(
+            (node): node is AST.RegularElement => node.type === "RegularElement"
+          );
+          backButtonElementChildren = childElements.map((child) => child.name);
+          const labelSpan = childElements.find((child) => child.name === "span");
+          if (labelSpan) {
+            backButtonSpanText = labelSpan.fragment.nodes
+              .filter((node): node is AST.Text => node.type === "Text")
+              .map((node) => node.data.trim())
+              .join("");
+          }
+        }
+      }
+
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        visitTemplate(child);
+      }
+    }
+
+    visitTemplate(compiled.ast.fragment);
+
+    expect(backButtonDirectText).toBe("");
+    expect(backButtonElementChildren).toEqual(["svg", "span"]);
+    expect(backButtonSpanText).toBe("Dashboard");
+
+    const rules = new Map<string, Record<string, string>>();
+    function visitCss(value: unknown) {
+      if (Array.isArray(value)) {
+        for (const item of value) visitCss(item);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+      const record = value as Record<string, unknown>;
+      if (record.type === "Rule") {
+        const prelude = record.prelude as { start?: number; end?: number } | undefined;
+        const block = record.block as { children?: Array<Record<string, unknown>> } | undefined;
+        if (typeof prelude?.start === "number" && typeof prelude?.end === "number") {
+          const selector = source.slice(prelude.start, prelude.end).replace(/\s+/g, " ").trim();
+          const declarations: Record<string, string> = rules.get(selector) ?? {};
+          for (const item of block?.children ?? []) {
+            if (
+              item.type === "Declaration" &&
+              typeof item.property === "string" &&
+              typeof item.value === "string"
+            ) {
+              declarations[item.property.trim()] = item.value.trim();
+            }
+          }
+          rules.set(selector, declarations);
+        }
+      }
+      for (const child of Object.values(record)) {
+        visitCss(child);
+      }
+    }
+
+    visitCss(compiled.ast.css);
+
+    expect(rules.get(".history-back span")).toEqual({
+      "text-decoration": "underline",
+      "text-decoration-color": "var(--line-2)",
+      "text-underline-offset": "4px"
+    });
+    expect(rules.get(".history-back svg")).toEqual({
+      "flex-shrink": "0"
+    });
+    expect(rules.get(".btn-text")?.["text-decoration"]).toBeUndefined();
+    expect(rules.get(".btn-text:hover") ?? rules.get(".history-back:hover")).toEqual({
+      color: "var(--ink)"
+    });
+  });
 });

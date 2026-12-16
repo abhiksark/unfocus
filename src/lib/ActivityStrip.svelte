@@ -139,7 +139,7 @@
       onkeydown={(event) => void navigate(event, index)}
       onfocus={() => { focusedIndex = index; selectedIndex = index; }}
       onmouseenter={() => (selectedIndex = index)}
-      onclick={() => { focusedIndex = index; selectedIndex = index; }}
+      onclick={(event) => { focusedIndex = index; selectedIndex = index; event.currentTarget.focus(); }}
     >
       <span class="bar" aria-hidden="true">
         <span class="active" style={`height:${interval.active * 100}%`}></span>

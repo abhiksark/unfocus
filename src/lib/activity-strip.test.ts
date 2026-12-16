@@ -206,4 +206,101 @@ describe("ActivityStrip decluttered markup and SVG markers", () => {
     expect(diamondSvgs.some((svg) => svg.ancestors.includes("ul.legend"))).toBe(true);
     expect(source).toMatch(/!stripElement\?\.contains\(next\)\s*&&\s*!readoutElement\?\.contains\(next\)/);
   });
+
+  test("focuses event.currentTarget in .bucket onclick so macOS WebKit pointer clicks pin .readout", async () => {
+    const source = await Bun.file(new URL("./ActivityStrip.svelte", import.meta.url)).text();
+    const compiled = compile(source, {
+      filename: "src/lib/ActivityStrip.svelte",
+      generate: false,
+      modernAst: true
+    });
+    expect(compiled.warnings).toEqual([]);
+
+    let bucketOnclickSource = null as string | null;
+    let bucketOnclickCallsCurrentTargetFocus = false;
+
+    function callsParamCurrentTargetFocus(node: unknown, paramName: string): boolean {
+      if (Array.isArray(node)) {
+        return node.some((item) => callsParamCurrentTargetFocus(item, paramName));
+      }
+      if (node === null || typeof node !== "object") return false;
+      const record = node as Record<string, unknown>;
+      if (record.type === "CallExpression" && Array.isArray(record.arguments) && record.arguments.length === 0) {
+        const callee = record.callee as Record<string, unknown> | undefined;
+        if (
+          callee?.type === "MemberExpression" &&
+          callee.computed === false &&
+          (callee.property as { type?: string; name?: string } | undefined)?.type === "Identifier" &&
+          (callee.property as { name?: string }).name === "focus"
+        ) {
+          const target = callee.object as Record<string, unknown> | undefined;
+          if (
+            target?.type === "MemberExpression" &&
+            target.computed === false &&
+            (target.property as { type?: string; name?: string } | undefined)?.type === "Identifier" &&
+            (target.property as { name?: string }).name === "currentTarget" &&
+            (target.object as { type?: string; name?: string } | undefined)?.type === "Identifier" &&
+            (target.object as { name?: string }).name === paramName
+          ) {
+            return true;
+          }
+        }
+      }
+      return Object.values(record).some((child) => callsParamCurrentTargetFocus(child, paramName));
+    }
+
+    function visit(value: unknown) {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+
+      if ((value as { type?: string }).type === "RegularElement") {
+        const element = value as AST.RegularElement;
+        const classes = new Set(
+          (staticAttribute(element, "class") ?? "").split(/\s+/).filter(Boolean)
+        );
+        if (element.name === "button" && classes.has("bucket")) {
+          const onclickAttr = element.attributes.find(
+            (candidate): candidate is AST.Attribute =>
+              candidate.type === "Attribute" && candidate.name === "onclick"
+          );
+          if (onclickAttr) {
+            bucketOnclickSource = source.slice(onclickAttr.start, onclickAttr.end);
+            const attrValue = onclickAttr.value as unknown as {
+              type?: string;
+              expression?: {
+                type?: string;
+                params?: Array<{ type?: string; name?: string }>;
+                body?: unknown;
+              };
+            };
+            const expr = attrValue?.type === "ExpressionTag" ? attrValue.expression : undefined;
+            const firstParam =
+              expr?.type === "ArrowFunctionExpression" && expr.params?.length === 1
+                ? expr.params[0]
+                : undefined;
+            if (firstParam?.type === "Identifier" && firstParam.name) {
+              bucketOnclickCallsCurrentTargetFocus = callsParamCurrentTargetFocus(
+                expr?.body,
+                firstParam.name
+              );
+            }
+          }
+        }
+      }
+
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        visit(child);
+      }
+    }
+
+    visit(compiled.ast.fragment);
+
+    expect(bucketOnclickSource).toBe(
+      "onclick={(event) => { focusedIndex = index; selectedIndex = index; event.currentTarget.focus(); }}"
+    );
+    expect(bucketOnclickCallsCurrentTargetFocus).toBe(true);
+  });
 });

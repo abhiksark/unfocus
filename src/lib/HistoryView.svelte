@@ -393,7 +393,7 @@
       >
         <path d="M13 8H3M7 4L3 8L7 12" />
       </svg>
-      Dashboard
+      <span>Dashboard</span>
     </button>
     <div>
       <p class="t-label">History</p>
@@ -739,13 +739,9 @@
 
   .btn-text {
     border: 0;
-    padding: 6px 2px;
     color: var(--ink-2);
     background: transparent;
     font-size: 0.85rem;
-    text-decoration: underline;
-    text-decoration-color: var(--line-2);
-    text-underline-offset: 4px;
   }
 
   .btn-text:hover {
@@ -763,6 +759,16 @@
     align-items: center;
     gap: 6px;
     padding: 10px var(--s2);
+  }
+
+  .history-back svg {
+    flex-shrink: 0;
+  }
+
+  .history-back span {
+    text-decoration: underline;
+    text-decoration-color: var(--line-2);
+    text-underline-offset: 4px;
   }
 
   .btn-ghost {
