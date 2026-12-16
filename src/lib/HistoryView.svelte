@@ -23,10 +23,6 @@
     createHistoryDayLoader
   } from "$lib/history-loader";
   import { breakOutcomeStats } from "$lib/break-summary";
-  import {
-    focusSwitchStemHeight,
-    formatAverageSwitchCadence
-  } from "$lib/focus-switches";
   import { invoke } from "@tauri-apps/api/core";
   import { tick, untrack } from "svelte";
 
@@ -66,7 +62,9 @@
     getBreakRange: ({ startMs, endMs }: { startMs: number; endMs: number }) =>
       invoke<BreakHistoryEvent[]>("get_break_range", { startMs, endMs }),
     getFocusSwitchRange: ({ boundaries }: { boundaries: number[] }) =>
-      invoke<number[]>("get_focus_switch_range", { boundaries })
+      invoke<number[]>("get_focus_switch_range", { boundaries }),
+    getFocusBlockRange: ({ boundaries }: { boundaries: number[] }) =>
+      invoke<number[]>("get_focus_block_range", { boundaries })
   };
 
   const selectedCalendarDay = $derived(
@@ -79,16 +77,6 @@
   const monthMarkers = $derived(calendar ? historyMonthMarkers(calendar) : []);
   const previewHour = $derived(
     detail?.hourSlots.find((slot) => slot.slotIndex === previewHourIndex) ?? null
-  );
-  const maxDetailHourSwitches = $derived(
-    detail
-      ? detail.hourSlots.reduce((max, slot) => Math.max(max, slot.focusSwitches), 0)
-      : 0
-  );
-  const detailSwitchCadence = $derived(
-    detail
-      ? formatAverageSwitchCadence(detail.focusSwitches, detail.totals.activeMs / 1_000)
-      : null
   );
   const selectedBreakStats = $derived(
     detail
@@ -541,11 +529,13 @@
                     <span class="num">{detail.totals.longestLabel}</span>
                     <span class="t-micro">Longest stretch</span>
                   </div>
-                  <div class="stat" class:is-zero={detail.focusSwitches <= 0}>
-                    <span class="num">{detail.focusSwitches}</span>
-                    <span class="t-micro">
-                      Focus switches{detailSwitchCadence ? ` · ${detailSwitchCadence}` : ""}
+                  <div class="stat" class:is-zero={detail.focusBlocks <= 0 && detail.focusSwitches <= 0}>
+                    <span class="num">
+                      {detail.focusBlocks <= 0 && detail.focusSwitches <= 0
+                        ? "0 blocks"
+                        : `${detail.focusBlocks} ${detail.focusBlocks === 1 ? "block" : "blocks"} · ${detail.focusSwitches} ${detail.focusSwitches === 1 ? "switch" : "switches"}`}
                     </span>
+                    <span class="t-micro">Focus</span>
                   </div>
                 </div>
               {/if}
@@ -574,7 +564,6 @@
             <li><span class="legend-swatch is-afk" aria-hidden="true"></span>Away</li>
             <li><span class="legend-swatch is-mixed" aria-hidden="true"></span>Mixed</li>
             <li><span class="legend-swatch is-blank" aria-hidden="true"></span>No data</li>
-            <li><span class="legend-swatch is-rhythm" aria-hidden="true"></span>Focus switches</li>
             <li><span class="break-symbol" aria-hidden="true">◆</span>Break outcome</li>
           </ul>
 
@@ -653,21 +642,6 @@
                         </ul>
                       </div>
                     {/if}
-                  {/if}
-                </span>
-              {/each}
-            </div>
-            <div class="rhythm-row" aria-hidden="true">
-              {#each detail.hourSlots as slot (slot.slotIndex)}
-                <span
-                  class="rhythm-cell"
-                  class:is-highlighted={previewHourIndex === slot.slotIndex}
-                >
-                  {#if slot.focusSwitches > 0}
-                    <span
-                      class="rhythm-stem"
-                      style={`height:${focusSwitchStemHeight(slot.focusSwitches, maxDetailHourSwitches, 60)}%`}
-                    ></span>
                   {/if}
                 </span>
               {/each}
@@ -1000,7 +974,7 @@
 
   .summary-groups {
     display: grid;
-    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--s5);
   }
 
@@ -1024,7 +998,7 @@
 
   .stats {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--s3);
   }
 
@@ -1052,6 +1026,7 @@
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.02em;
+    line-height: 1.25;
   }
 
   .stat-hint {
@@ -1077,39 +1052,6 @@
     height: 44px;
     gap: 2px;
     grid-template-columns: repeat(24, minmax(0, 1fr));
-  }
-
-  .rhythm-row {
-    display: grid;
-    height: 16px;
-    gap: 2px;
-    margin-top: 4px;
-    border-bottom: 1px solid var(--line);
-    grid-template-columns: repeat(24, minmax(0, 1fr));
-  }
-
-  .rhythm-cell {
-    display: flex;
-    align-items: flex-end;
-    justify-content: center;
-    padding-bottom: 1px;
-  }
-
-  .rhythm-stem {
-    width: 55%;
-    min-width: 2px;
-    border-radius: 1px 1px 0 0;
-    background: var(--ink-3);
-    transition: background-color 120ms ease;
-  }
-
-  .rhythm-cell.is-highlighted .rhythm-stem {
-    background: var(--ink);
-  }
-
-  .legend-swatch.is-rhythm {
-    background: var(--ink-2);
-    opacity: 0.78;
   }
 
   .slot {
@@ -1252,6 +1194,12 @@
 
     .summary-groups {
       gap: var(--s4);
+    }
+  }
+
+  @media (max-width: 600px) {
+    .summary-groups {
+      grid-template-columns: 1fr;
     }
   }
 

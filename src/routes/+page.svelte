@@ -59,7 +59,10 @@
     type ReminderStatus
   } from "$lib/reminder-status";
   import type { BreakSummary } from "$lib/break-summary";
-  import type { FocusSwitchSummary } from "$lib/focus-switches";
+  import type {
+    FocusPreferencesInput,
+    FocusSwitchSummary
+  } from "$lib/focus-switches";
   import {
     createRefreshGenerationGuard,
     createRequestSequence,
@@ -184,8 +187,13 @@
   );
   let focusSwitchRecoveryPending = $state<"retry" | "startNew" | null>(null);
   let focusSwitchRecoveryError = $state<ReflectionRecoveryError>(null);
+  let focusMutationError = $state<string | null>(null);
+  let focusMutationInFlight = 0;
+  let focusContextAutoSyncKey: string | null = null;
+  let syncedFocusContextKey: string | null = null;
   const focusSwitchRefreshGeneration = createRefreshGenerationGuard();
   const focusSwitchRequests = createRequestSequence();
+  const focusMutationRequests = createRequestSequence();
 
   function errorMessage(value: unknown): string {
     return value instanceof Error ? value.message : String(value);
@@ -311,11 +319,127 @@
     }
   }
 
+  function currentTzOffsetMinutes(): number {
+    const offset = -new Date().getTimezoneOffset();
+    return offset === 0 ? 0 : offset;
+  }
+
+  function applyMutatedFocusSummary(summary: FocusSwitchSummary): void {
+    focusSwitchResource = applyReflectionSnapshot(
+      {
+        loadHealth: { status: "available", recovery: "none" },
+        data: summary
+      },
+      "Local focus-switch storage is unavailable."
+    );
+    focusSwitchRecoveryError = recoveryErrorAfterReflectionPoll(
+      focusSwitchRecoveryError,
+      focusSwitchResource
+    );
+  }
+
+  async function runFocusMutation(
+    call: () => Promise<FocusSwitchSummary>,
+    fallbackError: string | null
+  ): Promise<boolean> {
+    focusMutationInFlight += 1;
+    if (fallbackError !== null) focusMutationError = null;
+    focusSwitchRefreshGeneration.invalidate();
+    try {
+      const result = await settleLatestRequest(focusMutationRequests, call);
+      focusSwitchRefreshGeneration.invalidate();
+      if (!result.latest) return true;
+      if (result.settled.status === "fulfilled") {
+        focusMutationError = null;
+        applyMutatedFocusSummary(result.settled.value);
+        return true;
+      }
+      if (fallbackError !== null) {
+        focusMutationError = `${fallbackError}: ${errorMessage(result.settled.reason)}`;
+      }
+      return false;
+    } finally {
+      focusMutationInFlight = Math.max(0, focusMutationInFlight - 1);
+      focusSwitchRefreshGeneration.invalidate();
+    }
+  }
+
+  async function saveFocusPreferences(
+    preferences: FocusPreferencesInput,
+    fallbackError: string | null = "Could not save focus preferences"
+  ): Promise<boolean> {
+    const ok = await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("save_focus_preferences", { preferences }),
+      fallbackError
+    );
+    if (ok) {
+      syncedFocusContextKey = `${preferences.tzOffsetMinutes}:${preferences.dayStartHour}`;
+      focusContextAutoSyncKey = syncedFocusContextKey;
+    }
+    return ok;
+  }
+
+  function maybeAutoSyncFocusContext(
+    summary: FocusSwitchSummary,
+    targetDayStartHour = dayStartHour,
+    silent = true
+  ): void {
+    const tzOffsetMinutes = currentTzOffsetMinutes();
+    const key = `${tzOffsetMinutes}:${targetDayStartHour}`;
+    if (syncedFocusContextKey === key || focusContextAutoSyncKey === key) return;
+    if (silent && focusMutationInFlight > 0) return;
+    focusContextAutoSyncKey = key;
+    void saveFocusPreferences(
+      {
+        dailyGoalBlocks: summary.dailyGoalBlocks,
+        driftWhisperEnabled: summary.driftWhisperEnabled,
+        anchorTask: summary.anchorTask,
+        anchorApps: summary.anchorApps,
+        tzOffsetMinutes,
+        dayStartHour: targetDayStartHour
+      },
+      silent ? null : "Could not update focus day boundary"
+    );
+  }
+
+  async function snoozeFocusWhisper(minutes: number): Promise<void> {
+    await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("snooze_focus_whisper", { minutes }),
+      minutes > 0 ? "Could not snooze drift whisper" : "Could not unsnooze drift whisper"
+    );
+  }
+
+  async function addParkedImpulse(text: string): Promise<boolean> {
+    return runFocusMutation(
+      () => invoke<FocusSwitchSummary>("add_parked_impulse", { text }),
+      "Could not park impulse"
+    );
+  }
+
+  async function removeParkedImpulse(id: number): Promise<void> {
+    await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("remove_parked_impulse", { id }),
+      "Could not dismiss parked impulse"
+    );
+  }
+
+  async function clearParkedImpulses(): Promise<void> {
+    await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("clear_parked_impulses"),
+      "Could not clear parked impulses"
+    );
+  }
+
   function setDayStartHour(hour: number): void {
     dayStartHour = hour;
     historyMounted = false;
     historyScrollY = 0;
     writeDayStartHour(browserStorage(), hour);
+    focusContextAutoSyncKey = null;
+    const summary = focusSwitchResource.refresh.data;
+    if (summary && focusSwitchResource.storageHealth?.status === "available") {
+      maybeAutoSyncFocusContext(summary, hour, false);
+    }
   }
 
   async function refresh() {
@@ -418,7 +542,8 @@
     const focusSwitchCurrent =
       focusSwitches.latest &&
       focusSwitchRefreshGeneration.isCurrent(focusSwitchGeneration) &&
-      focusSwitchRecoveryPending === null;
+      focusSwitchRecoveryPending === null &&
+      focusMutationInFlight === 0;
     if (focusSwitchCurrent && focusSwitches.settled.status === "fulfilled") {
       focusSwitchResource = applyReflectionSnapshot(
         focusSwitches.settled.value,
@@ -428,6 +553,12 @@
         focusSwitchRecoveryError,
         focusSwitchResource
       );
+      if (
+        focusSwitches.settled.value.loadHealth.status === "available" &&
+        focusSwitches.settled.value.data !== null
+      ) {
+        maybeAutoSyncFocusContext(focusSwitches.settled.value.data);
+      }
     } else if (focusSwitchCurrent && focusSwitches.settled.status === "rejected") {
       focusSwitchResource = applyReflectionFailure(
         focusSwitchResource,
@@ -456,10 +587,18 @@
         invoke<LocalSnapshot<FocusSwitchSummary>>("get_focus_switch_summary")
       );
       if (followUp.latest && followUp.settled.status === "fulfilled") {
+        focusMutationError = null;
+        focusContextAutoSyncKey = null;
         focusSwitchResource = applyReflectionSnapshot(
           followUp.settled.value,
           "Local focus-switch storage is unavailable."
         );
+        if (
+          followUp.settled.value.loadHealth.status === "available" &&
+          followUp.settled.value.data !== null
+        ) {
+          maybeAutoSyncFocusContext(followUp.settled.value.data);
+        }
       } else {
         focusSwitchRecoveryError = "followUp";
       }
@@ -1191,6 +1330,7 @@
       focusSwitchStorageHealth={focusSwitchResource.storageHealth}
       {focusSwitchRecoveryPending}
       {focusSwitchRecoveryError}
+      {focusMutationError}
       {dayStartHour}
       onDayStartChange={setDayStartHour}
       {savedSettings}
@@ -1237,6 +1377,11 @@
       onStartNewBreakHistory={() => void recoverBreakHistory("startNew")}
       onRetryFocusSwitchHistory={() => void recoverFocusSwitches("retry")}
       onStartNewFocusSwitchHistory={() => void recoverFocusSwitches("startNew")}
+      onSaveFocusPreferences={async (preferences) => { await saveFocusPreferences(preferences); }}
+      onSnoozeFocusWhisper={snoozeFocusWhisper}
+      onAddParkedImpulse={addParkedImpulse}
+      onRemoveParkedImpulse={removeParkedImpulse}
+      onClearParkedImpulses={clearParkedImpulses}
     />
   </div>
   {#if historyMounted}

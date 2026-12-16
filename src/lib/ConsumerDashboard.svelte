@@ -56,13 +56,12 @@
     type TodayActivity
   } from "$lib/today-activity";
 
-  import {
-    focusSwitchRefreshCaption,
-    formatAverageSwitchCadence,
-    weekFocusSwitchCaption,
-    type FocusSwitchSummary
+  import type {
+    FocusPreferencesInput,
+    FocusSwitchSummary
   } from "$lib/focus-switches";
   import ActivityStrip from "./ActivityStrip.svelte";
+  import FocusSection from "./FocusSection.svelte";
   import { activityWindowLabel } from "./activity-strip";
 
   type SettingsResult = "saved" | "reset" | null;
@@ -93,6 +92,7 @@
     focusSwitchStorageHealth: StorageLoadHealth | null;
     focusSwitchRecoveryPending: "retry" | "startNew" | null;
     focusSwitchRecoveryError: "operation" | "followUp" | null;
+    focusMutationError: string | null;
     dayStartHour: number;
     savedSettings: ReminderSettings | null;
     settingsStorageHealth: StorageLoadHealth | null;
@@ -137,6 +137,11 @@
     onStartNewBreakHistory: () => void;
     onRetryFocusSwitchHistory: () => void;
     onStartNewFocusSwitchHistory: () => void;
+    onSaveFocusPreferences: (preferences: FocusPreferencesInput) => Promise<void> | void;
+    onSnoozeFocusWhisper: (minutes: number) => Promise<void> | void;
+    onAddParkedImpulse: (text: string) => Promise<boolean> | void;
+    onRemoveParkedImpulse: (id: number) => Promise<void> | void;
+    onClearParkedImpulses: () => Promise<void> | void;
   };
 
   let {
@@ -164,6 +169,7 @@
     focusSwitchStorageHealth,
     focusSwitchRecoveryPending,
     focusSwitchRecoveryError,
+    focusMutationError,
     dayStartHour,
     savedSettings,
     settingsStorageHealth,
@@ -207,37 +213,14 @@
     onRetryBreakHistory,
     onStartNewBreakHistory,
     onRetryFocusSwitchHistory,
-    onStartNewFocusSwitchHistory
+    onStartNewFocusSwitchHistory,
+    onSaveFocusPreferences,
+    onSnoozeFocusWhisper,
+    onAddParkedImpulse,
+    onRemoveParkedImpulse,
+    onClearParkedImpulses
   }: Props = $props();
 
-  const focusSwitchSummary = $derived(
-    focusSwitchRefresh.status === "fresh" || focusSwitchRefresh.status === "stale"
-      ? focusSwitchRefresh.data
-      : null
-  );
-  const focusSwitchStorageUnavailable = $derived(
-    focusSwitchStorageHealth?.status === "unavailable"
-  );
-  const focusSwitchCadence = $derived(
-    focusSwitchSummary &&
-      (activityRefresh.status === "fresh" || activityRefresh.status === "stale")
-      ? formatAverageSwitchCadence(
-          focusSwitchSummary.lastDaySwitches,
-          activityRefresh.data.activeSeconds
-        )
-      : null
-  );
-  const focusSwitchWeekLine = $derived(
-    focusSwitchSummary ? weekFocusSwitchCaption(focusSwitchSummary) : ""
-  );
-  const focusSwitchCaptionText = $derived(focusSwitchRefreshCaption(focusSwitchRefresh));
-  const focusSwitchRecoveryFeedback = $derived(
-    focusSwitchRecoveryError === "operation"
-      ? "Could not update local focus-switch history. The break timer is unaffected."
-      : focusSwitchRecoveryError === "followUp"
-        ? "Focus-switch history was updated, but its current state could not be refreshed."
-        : null
-  );
   const progress = $derived(focusProgress(reminderStatus, savedSettings));
   const pauseLabel = $derived(
     reminderActionPending === "pause_reminders"
@@ -698,6 +681,24 @@
 
   <hr class="rule" />
 
+  <FocusSection
+    {focusSwitchRefresh}
+    {focusSwitchStorageHealth}
+    {focusSwitchRecoveryPending}
+    {focusSwitchRecoveryError}
+    {focusMutationError}
+    {dayStartHour}
+    {onRetryFocusSwitchHistory}
+    {onStartNewFocusSwitchHistory}
+    onSavePreferences={onSaveFocusPreferences}
+    onSnoozeWhisper={onSnoozeFocusWhisper}
+    onAddImpulse={onAddParkedImpulse}
+    onRemoveImpulse={onRemoveParkedImpulse}
+    onClearImpulses={onClearParkedImpulses}
+  />
+
+  <hr class="rule" />
+
   <section class="section" aria-labelledby="today-title">
     <div class="section-head">
       <h2 id="today-title" class="t-title">Your day</h2>
@@ -814,22 +815,10 @@
             <span class="num">{formatActivityDuration(todayActivity.longestActiveSeconds)}</span>
             <span class="t-micro">Longest activity stretch</span>
           </div>
-          <div
-            class="stat"
-            class:is-zero={!focusSwitchSummary || focusSwitchSummary.lastDaySwitches <= 0}
-            title={focusSwitchCaptionText}
-          >
-            <span class="num">
-              {focusSwitchSummary ? focusSwitchSummary.lastDaySwitches : "—"}
-            </span>
-            <span class="t-micro">
-              Focus switches{focusSwitchCadence ? ` · ${focusSwitchCadence}` : ""}
-            </span>
-          </div>
         </div>
 
         <p class="t-micro stretch-note">
-          {todayActivity.deepBlockCount} activity {todayActivity.deepBlockCount === 1 ? "stretch" : "stretches"} of {formatActivityDuration(todayActivity.deepBlockMinSeconds)} or more.{focusSwitchWeekLine ? ` ${focusSwitchWeekLine}` : ""}
+          {todayActivity.deepBlockCount} activity {todayActivity.deepBlockCount === 1 ? "stretch" : "stretches"} of {formatActivityDuration(todayActivity.deepBlockMinSeconds)} or more.
         </p>
         <ActivityStrip activity={todayActivity} endMs={activityEndMs} {dayStartHour}
           stale={activityRefresh.status === "stale"} {visible} {breakRefresh} {focusSwitchRefresh} />
@@ -840,7 +829,7 @@
           </p>
         {/if}
         <p class="t-micro activity-note">
-          {activityFootnote(todayActivity.afkThresholdSeconds)} · {focusSwitchCaptionText}
+          {activityFootnote(todayActivity.afkThresholdSeconds)}
         </p>
       {/if}
     {:else if activityRefresh.status === "unavailable"}
@@ -849,41 +838,6 @@
       </p>
     {:else}
       <p class="t-micro" role="status">{todayLoadingCaption()}</p>
-    {/if}
-
-    {#if focusSwitchRecoveryFeedback}
-      <p class="t-micro is-error" role="status">{focusSwitchRecoveryFeedback}</p>
-    {/if}
-
-    {#if focusSwitchStorageUnavailable}
-      <div class="history-unavailable" role="status">
-        <p class="t-label">Focus-switch history unavailable</p>
-        <p class="t-micro">
-          Unfocus could not read local focus-switch history. The break timer is unaffected.
-        </p>
-        <div class="recovery-actions">
-          <button
-            class="btn-ghost"
-            type="button"
-            onclick={onRetryFocusSwitchHistory}
-            disabled={focusSwitchRecoveryPending !== null}
-          >
-            {focusSwitchRecoveryPending === "retry" ? "Retrying…" : "Retry"}
-          </button>
-          {#if focusSwitchStorageHealth?.recovery === "retryOrStartNew"}
-            <button
-              class="btn-ghost"
-              type="button"
-              onclick={onStartNewFocusSwitchHistory}
-              disabled={focusSwitchRecoveryPending !== null}
-            >
-              {focusSwitchRecoveryPending === "startNew" ? "Starting new…" : "Start new"}
-            </button>
-          {/if}
-        </div>
-      </div>
-    {:else if focusSwitchRefresh.status === "unavailable"}
-      <p class="t-micro is-error" role="status">{focusSwitchCaptionText}</p>
     {/if}
   </section>
 
@@ -1221,8 +1175,8 @@
   }
 
   .activity-stats {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    max-width: 50rem;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    max-width: 40rem;
     margin-top: var(--s1);
   }
 

@@ -117,6 +117,7 @@ export type HistoryHourSlot = HistoryHourSlotRequest & {
 export type HistoryDay = Omit<HistoryDayRequest, "hourSlots"> & {
   totals: HistoryTotals;
   focusSwitches: number;
+  focusBlocks: number;
   breakCounts: HistoryBreakCount[];
   hourSlots: HistoryHourSlot[];
 };
@@ -602,7 +603,8 @@ export function materializeHistoryPage(
   dailyBuckets: ActivityRangeBucket[],
   hourlyBuckets: ActivityRangeBucket[],
   breakEvents: BreakHistoryEvent[],
-  hourlyFocusSwitches?: number[]
+  hourlyFocusSwitches?: number[],
+  dailyFocusBlocks?: number[]
 ): HistoryPage {
   if (dailyBuckets.length !== request.days.length) {
     throw new RangeError(
@@ -619,6 +621,8 @@ export function materializeHistoryPage(
   const hasFocusSwitches =
     Array.isArray(hourlyFocusSwitches) &&
     hourlyFocusSwitches.length === request.hourBoundariesMs.length - 1;
+  const hasFocusBlocks =
+    Array.isArray(dailyFocusBlocks) && dailyFocusBlocks.length === request.days.length;
 
   const filteredEvents = breakEvents
     .filter(
@@ -662,11 +666,17 @@ export function materializeHistoryPage(
       };
     });
     const dayFocusSwitches = hourSlots.reduce((total, slot) => total + slot.focusSwitches, 0);
+    const rawFocusBlocks = hasFocusBlocks ? dailyFocusBlocks[index] : 0;
+    const focusBlocks =
+      typeof rawFocusBlocks === "number" && Number.isFinite(rawFocusBlocks) && rawFocusBlocks > 0
+        ? Math.floor(rawFocusBlocks)
+        : 0;
 
     return {
       ...day,
       totals,
       focusSwitches: dayFocusSwitches,
+      focusBlocks,
       breakCounts: breakCounts(dayEvents),
       hourSlots
     };

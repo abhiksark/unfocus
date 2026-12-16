@@ -12,11 +12,7 @@
     visibleAxisLabels
   } from "./activity-strip";
   import type { BreakSummary } from "./break-summary";
-  import {
-    describeSwitchRhythm,
-    focusSwitchStemHeight,
-    type FocusSwitchSummary
-  } from "./focus-switches";
+  import type { FocusSwitchSummary } from "./focus-switches";
   import type { BreakHistoryEvent } from "./history";
   import type { RefreshState } from "./refresh-state";
   import { stripAxisTicks, type TodayActivity } from "./today-activity";
@@ -48,10 +44,6 @@
   let stripElement: HTMLDivElement;
   let readoutElement: HTMLDivElement;
   const intervals = $derived(activityIntervals(activity, endMs, events, focusSwitchBuckets));
-  const maxSwitches = $derived(
-    intervals.reduce((max, interval) => Math.max(max, interval.focusSwitches ?? 0), 0)
-  );
-  const rhythmObservation = $derived(describeSwitchRhythm(intervals));
   const selected = $derived(selectedIndex === null ? null : intervals[selectedIndex]);
   const ticks = $derived(stripAxisTicks(activity.windowSeconds, endMs, dayStartHour));
   $effect(() => {
@@ -160,7 +152,13 @@
 <div class="activity-chart">
 <div class="chart-note">Each bar represents 30 minutes. Hover or focus a bar for details.</div>
 <div class="plot">
-<div class="strip" bind:this={stripElement} role="group" aria-label={stale ? "Last-known activity, half-hour intervals" : "Activity, half-hour intervals"}>
+<div
+  class="strip"
+  bind:this={stripElement}
+  role="group"
+  aria-label={stale ? "Last-known activity, half-hour intervals" : "Activity, half-hour intervals"}
+  onmouseleave={() => (selectedIndex = null)}
+>
   {#each intervals as interval, index (index)}
     <button
       type="button"
@@ -177,14 +175,6 @@
         <span class="active" style={`height:${interval.active * 100}%`}></span>
         <span class="away" style={`height:${interval.away * 100}%`}></span>
         <span class="unknown" style={`height:${interval.unknown * 100}%`}></span>
-      </span>
-      <span class="rhythm-track" aria-hidden="true">
-        {#if (interval.focusSwitches ?? 0) > 0}
-          <span
-            class="rhythm-stem"
-            style={`height:${focusSwitchStemHeight(interval.focusSwitches ?? 0, maxSwitches, 30)}%`}
-          ></span>
-        {/if}
       </span>
       <span class="marker" aria-hidden="true">{interval.events.length > 0 ? "◆" : ""}</span>
     </button>
@@ -203,7 +193,6 @@
   <li><i class="active"></i>Active</li>
   <li><i class="away"></i>Away</li>
   <li><i class="unknown"></i>Unclassified</li>
-  <li><i class="rhythm-swatch"></i>Focus switches</li>
   <li><span>◆</span>Break outcome</li>
 </ul>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (This scrollable region needs keyboard focus to expose every recorded event.) -->
@@ -214,9 +203,6 @@
       <ul>{#each selected.events as event}<li>{breakEventLabel(event)}</li>{/each}</ul>
     {/if}
   {:else}
-    {#if rhythmObservation}
-      <p><strong>Switching rhythm</strong> · {rhythmObservation}</p>
-    {/if}
     <p>Unclassified time has no confirmed active or away reading.</p>
   {/if}
   {#if stale || breakRefresh.status === "stale" || breakRefresh.status === "unavailable" || markersFailed}
@@ -240,30 +226,6 @@
   .active { background: var(--accent); }
   .away { background: var(--away); }
   .unknown { background: repeating-linear-gradient(135deg, transparent 0 3px, var(--line) 3px 4px); }
-  .rhythm-track {
-    display: flex;
-    align-items: flex-end;
-    justify-content: center;
-    height: 18px;
-    margin-top: 4px;
-    padding-bottom: 1px;
-    border-bottom: 1px solid var(--line);
-  }
-  .rhythm-stem {
-    width: 60%;
-    min-width: 2px;
-    border-radius: 1px 1px 0 0;
-    background: var(--ink-3);
-    transition: background-color 120ms ease;
-  }
-  .bucket.selected .rhythm-stem,
-  .bucket:hover .rhythm-stem {
-    background: var(--ink);
-  }
-  .rhythm-swatch {
-    background: var(--ink-2);
-    opacity: 0.78;
-  }
   .marker { display: block; height: 22px; line-height: 22px; font-size: 0.75rem; }
   .axis { position: relative; height: 1.7em; color: var(--ink-2); font: 0.75rem var(--mono); }
   .axis > span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
