@@ -28,8 +28,10 @@ use break_ledger::{
 };
 use diagnostics::get_diagnostics;
 use focus_switches::{
-    get_focus_switch_range, get_focus_switch_summary, retry_focus_switch_history,
-    start_new_focus_switch_history, FocusSwitchHandle,
+    add_parked_impulse, clear_parked_impulses, get_focus_block_range, get_focus_switch_range,
+    get_focus_switch_summary, remove_parked_impulse, retry_focus_switch_history,
+    save_focus_preferences, snooze_focus_whisper, start_new_focus_switch_history,
+    FocusSwitchHandle,
 };
 #[cfg(desktop)]
 use instance::handle_secondary_launch;
@@ -279,6 +281,12 @@ pub fn run() {
             start_new_break_ledger,
             get_focus_switch_summary,
             get_focus_switch_range,
+            get_focus_block_range,
+            save_focus_preferences,
+            snooze_focus_whisper,
+            add_parked_impulse,
+            remove_parked_impulse,
+            clear_parked_impulses,
             retry_focus_switch_history,
             start_new_focus_switch_history,
             get_reminder_settings,

@@ -19,7 +19,7 @@ use crate::{
     },
     authorize_main_caller,
     break_ledger::{BreakEventKind, BreakLedgerHandle},
-    focus_switches::FocusSwitchHandle,
+    focus_switches::{FocusObserveInput, FocusSwitchHandle},
     overlay::{
         show_overlay, show_overlay_if_idle, OverlayController, MAX_OVERLAY_DURATION_SECONDS,
         MIN_OVERLAY_DURATION_SECONDS,
@@ -2368,15 +2368,19 @@ fn observe_focus_snapshot(focus_switches: &FocusSwitchHandle, now_ms: u64, probe
         ProbeReading::Available(idle_seconds) => Some(*idle_seconds),
         ProbeReading::Pending | ProbeReading::Failed(_) => None,
     };
-    match &probes.active_window_focus {
-        ProbeReading::Pending => {}
-        ProbeReading::Available(target) => {
-            focus_switches.observe(now_ms, Some(target.clone()), idle);
-        }
-        ProbeReading::Failed(_) => {
-            focus_switches.observe(now_ms, None, idle);
-        }
-    }
+    let focus = match &probes.active_window_focus {
+        ProbeReading::Pending => return,
+        ProbeReading::Available(target) => Some(target.as_ref()),
+        ProbeReading::Failed(_) => None,
+    };
+    let _ = focus_switches.observe(FocusObserveInput {
+        now_ms,
+        focus,
+        idle_seconds: idle,
+        work_minutes: 20,
+        overlay_active: false,
+        whisper_allowed: false,
+    });
 }
 
 pub(crate) struct ReminderReflectionHandles {
