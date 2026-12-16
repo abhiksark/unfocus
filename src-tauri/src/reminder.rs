@@ -19,6 +19,7 @@ use crate::{
     },
     authorize_main_caller,
     break_ledger::{BreakEventKind, BreakLedgerHandle},
+    focus_switches::FocusSwitchHandle,
     overlay::{
         show_overlay, show_overlay_if_idle, OverlayController, MAX_OVERLAY_DURATION_SECONDS,
         MIN_OVERLAY_DURATION_SECONDS,
@@ -1806,6 +1807,7 @@ struct ReminderSchedulerContext {
     probe_cache: ProbeCache,
     activity_tracker: ActivityTrackerHandle,
     break_ledger: BreakLedgerHandle,
+    focus_switches: FocusSwitchHandle,
     overlay_controller: OverlayController,
     settings_manager: ReminderSettingsManager,
     tray_status: TrayStatus,
@@ -2035,14 +2037,12 @@ impl ReminderScheduler {
     }
 
     fn observe_activity(&self) -> ProbeSnapshot {
-        // Activity segmentation is observe-only: probe failures freeze
-        // classification and never change the pure reminder clock.
+        // Activity segmentation and focus-switch tracking are observe-only:
+        // probe failures freeze classification and never change the pure reminder clock.
         let probes = self.context.probe_cache.snapshot();
-        observe_activity_snapshot(
-            &self.context.activity_tracker,
-            epoch_ms(SystemTime::now()),
-            &probes,
-        );
+        let now_ms = epoch_ms(SystemTime::now());
+        observe_activity_snapshot(&self.context.activity_tracker, now_ms, &probes);
+        observe_focus_snapshot(&self.context.focus_switches, now_ms, &probes);
         probes
     }
 
@@ -2363,11 +2363,32 @@ fn observe_activity_snapshot(
     }
 }
 
+fn observe_focus_snapshot(focus_switches: &FocusSwitchHandle, now_ms: u64, probes: &ProbeSnapshot) {
+    let idle = match &probes.idle_seconds {
+        ProbeReading::Available(idle_seconds) => Some(*idle_seconds),
+        ProbeReading::Pending | ProbeReading::Failed(_) => None,
+    };
+    match &probes.active_window_focus {
+        ProbeReading::Pending => {}
+        ProbeReading::Available(target) => {
+            focus_switches.observe(now_ms, Some(*target), idle);
+        }
+        ProbeReading::Failed(_) => {
+            focus_switches.observe(now_ms, None, idle);
+        }
+    }
+}
+
+pub(crate) struct ReminderReflectionHandles {
+    pub(crate) activity_tracker: ActivityTrackerHandle,
+    pub(crate) break_ledger: BreakLedgerHandle,
+    pub(crate) focus_switches: FocusSwitchHandle,
+}
+
 pub(crate) fn start_scheduler(
     app: AppHandle,
     probe_cache: ProbeCache,
-    activity_tracker: ActivityTrackerHandle,
-    break_ledger: BreakLedgerHandle,
+    reflection: ReminderReflectionHandles,
     presentation_controllers: ReminderPresentationControllers,
     settings_manager: ReminderSettingsManager,
     tray_status: TrayStatus,
@@ -2376,8 +2397,9 @@ pub(crate) fn start_scheduler(
     let context = ReminderSchedulerContext {
         app,
         probe_cache,
-        activity_tracker,
-        break_ledger,
+        activity_tracker: reflection.activity_tracker,
+        break_ledger: reflection.break_ledger,
+        focus_switches: reflection.focus_switches,
         overlay_controller: presentation_controllers.overlay,
         settings_manager,
         tray_status,
@@ -3953,6 +3975,7 @@ mod tests {
         ProbeSnapshot {
             idle_seconds,
             active_window_fullscreen,
+            active_window_focus: ProbeReading::Pending,
         }
     }
 

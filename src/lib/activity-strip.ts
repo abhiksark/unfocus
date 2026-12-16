@@ -1,4 +1,5 @@
 import { breakOutcomeStats, type BreakSummary } from "./break-summary";
+import { formatFocusSwitchCount, type FocusSwitchSummary } from "./focus-switches";
 import type { BreakHistoryEvent } from "./history";
 import { formatActivityDuration, type StripBucket, type TodayActivity } from "./today-activity";
 
@@ -8,6 +9,7 @@ export type ActivityInterval = {
   active: number;
   away: number;
   unknown: number;
+  focusSwitches: number | null;
   label: string;
   details: string;
   events: BreakHistoryEvent[];
@@ -58,14 +60,32 @@ export function activityWindowLabel(windowSeconds: number, endMs: number): strin
   return `${formatter.format(endMs - windowSeconds * 1_000)} – ${formatter.format(endMs)}`;
 }
 
+/** Epoch-ms boundaries matching the strip's equal-width bars. */
+export function activityStripBoundaries(
+  windowSeconds: number,
+  endMs: number,
+  bucketCount: number
+): number[] {
+  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0 || bucketCount <= 0) return [];
+  const startMs = Math.max(0, Math.round(endMs - windowSeconds * 1_000));
+  const spanMs = (windowSeconds * 1_000) / bucketCount;
+  const boundaries: number[] = [];
+  for (let i = 0; i <= bucketCount; i += 1) {
+    boundaries.push(Math.round(startMs + i * spanMs));
+  }
+  return boundaries;
+}
+
 export function activityIntervals(
   activity: Pick<TodayActivity, "strip" | "windowSeconds">,
   endMs: number,
-  events: BreakHistoryEvent[] = []
+  events: BreakHistoryEvent[] = [],
+  focusSwitches: number[] | null = null
 ): ActivityInterval[] {
   const startMs = endMs - activity.windowSeconds * 1_000;
   const spanMs = activity.windowSeconds * 1_000 / activity.strip.length;
   const time = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+  const hasSwitches = Array.isArray(focusSwitches) && focusSwitches.length === activity.strip.length;
   return activity.strip.map((bucket, index) => {
     const start = startMs + index * spanMs;
     const end = start + spanMs;
@@ -73,9 +93,22 @@ export function activityIntervals(
     const label = `${time.format(start)}–${time.format(end)}`;
     const duration = (share: number) => formatActivityDuration(Math.round(share * spanMs / 1_000));
     const intervalEvents = events.filter((event) => event.atMs >= start && event.atMs < end);
+    const rawSwitches = hasSwitches ? focusSwitches[index] : null;
+    const switches =
+      typeof rawSwitches === "number" && Number.isFinite(rawSwitches) && rawSwitches >= 0
+        ? Math.floor(rawSwitches)
+        : null;
+    const baseDetails = `${duration(shares.active)} active · ${duration(shares.away)} away · ${duration(shares.unknown)} unclassified`;
     return {
-      startMs: start, endMs: end, ...shares, label,
-      details: `${duration(shares.active)} active · ${duration(shares.away)} away · ${duration(shares.unknown)} unclassified`,
+      startMs: start,
+      endMs: end,
+      ...shares,
+      focusSwitches: switches,
+      label,
+      details:
+        switches !== null && switches > 0
+          ? `${baseDetails} · ${formatFocusSwitchCount(switches)}`
+          : baseDetails,
       events: intervalEvents
     };
   });
@@ -97,6 +130,11 @@ export function breakMarkerRefreshKey(summary: BreakSummary, endMs: number): str
   return `${Math.floor(endMs / 30_000)}:${breakOutcomeStats(summary).map((stat) => stat.count).join(":")}`;
 }
 
+/** Refresh strip switch counts on count changes or every thirty seconds. */
+export function focusSwitchRefreshKey(summary: FocusSwitchSummary, endMs: number): string {
+  return `${Math.floor(endMs / 30_000)}:${summary.lastDaySwitches}:${summary.probeAvailable ? 1 : 0}`;
+}
+
 /** Fence late native responses when the window changes, hides, or unmounts. */
 export function createBreakMarkerLoader(
   fetcher: (range: { startMs: number; endMs: number }) => Promise<BreakHistoryEvent[]>,
@@ -111,6 +149,27 @@ export function createBreakMarkerLoader(
       try {
         const events = await fetcher({ startMs, endMs });
         if (generation === requested) apply(events);
+      } catch {
+        if (generation === requested) fail();
+      }
+    }
+  };
+}
+
+/** Fence late focus-switch range responses when the window changes, hides, or unmounts. */
+export function createFocusSwitchRangeLoader(
+  fetcher: (request: { boundaries: number[] }) => Promise<number[]>,
+  apply: (counts: number[]) => void,
+  fail: () => void
+) {
+  let generation = 0;
+  return {
+    cancel() { generation += 1; },
+    async load(boundaries: number[]) {
+      const requested = ++generation;
+      try {
+        const counts = await fetcher({ boundaries });
+        if (generation === requested) apply(counts);
       } catch {
         if (generation === requested) fail();
       }

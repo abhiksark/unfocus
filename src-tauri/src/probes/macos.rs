@@ -1,10 +1,12 @@
+use super::FocusTarget;
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CGPoint, CGRect, CGSize};
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{
-    kCGWindowBounds, kCGWindowLayer, CGDirectDisplayID, CGDisplayBounds, CGError, CGEventSource,
-    CGEventSourceStateID, CGEventType, CGGetActiveDisplayList,
-    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID, CGDirectDisplayID,
+    CGDisplayBounds, CGError, CGEventSource, CGEventSourceStateID, CGEventType,
+    CGGetActiveDisplayList, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+    CGWindowListOption,
 };
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -159,6 +161,55 @@ pub(crate) fn frontmost_window_bounds() -> Result<Option<ScreenRect>, String> {
     Ok(None)
 }
 
+/// Combine an opaque Quartz `(owner_pid, window_number)` pair into a single
+/// privacy-safe focus identity without reading any window title or app name.
+fn encode_focus_target(owner_pid: i64, window_number: i64, self_pid: u32) -> Option<FocusTarget> {
+    let pid = u32::try_from(owner_pid).ok()?;
+    let window_id = u32::try_from(window_number).ok()?;
+    if pid == 0 || window_id == 0 {
+        return None;
+    }
+    let id = (u64::from(pid) << 32) | u64::from(window_id);
+    Some(FocusTarget {
+        id,
+        is_unfocus: pid == self_pid,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn active_window_focus() -> Result<Option<FocusTarget>, String> {
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let windows = CGWindowListCopyWindowInfo(options, NULL_WINDOW)
+        .ok_or("Quartz did not return a window list")?;
+    let self_pid = std::process::id();
+
+    for index in 0..windows.count() {
+        // SAFETY: `index` is within the array we just received.
+        let entry = unsafe { windows.value_at_index(index) };
+        if entry.is_null() {
+            continue;
+        }
+        // SAFETY: the window list holds CFDictionary entries.
+        let entry = unsafe { &*entry.cast::<CFDictionary>() };
+
+        let layer = dictionary_i64(entry, window_key_layer())
+            .ok_or_else(|| format!("Quartz window {index} has no valid layer"))?;
+        if layer != NORMAL_WINDOW_LAYER {
+            continue;
+        }
+
+        let owner_pid = dictionary_i64(entry, window_key_owner_pid())
+            .ok_or_else(|| format!("Quartz layer-0 window {index} has no valid owner PID"))?;
+        let window_number = dictionary_i64(entry, window_key_number())
+            .ok_or_else(|| format!("Quartz layer-0 window {index} has no valid window number"))?;
+
+        return Ok(encode_focus_target(owner_pid, window_number, self_pid));
+    }
+
+    Ok(None)
+}
+
 #[cfg(target_os = "macos")]
 fn window_key_layer() -> *const c_void {
     // SAFETY: reading an immutable framework constant.
@@ -169,6 +220,18 @@ fn window_key_layer() -> *const c_void {
 fn window_key_bounds() -> *const c_void {
     // SAFETY: reading an immutable framework constant.
     std::ptr::from_ref(unsafe { kCGWindowBounds }).cast()
+}
+
+#[cfg(target_os = "macos")]
+fn window_key_number() -> *const c_void {
+    // SAFETY: reading an immutable framework constant.
+    std::ptr::from_ref(unsafe { kCGWindowNumber }).cast()
+}
+
+#[cfg(target_os = "macos")]
+fn window_key_owner_pid() -> *const c_void {
+    // SAFETY: reading an immutable framework constant.
+    std::ptr::from_ref(unsafe { kCGWindowOwnerPID }).cast()
 }
 
 #[cfg(target_os = "macos")]
@@ -286,5 +349,21 @@ mod tests {
     #[test]
     fn a_window_with_no_displays_to_match_is_not_fullscreen() {
         assert!(!window_is_fullscreen(LAPTOP, &[]));
+    }
+
+    #[test]
+    fn encode_focus_target_packs_opaque_ids_and_marks_unfocus_pid() {
+        let external = encode_focus_target(412, 99, 777).expect("valid external target");
+        assert!(!external.is_unfocus);
+        let same_app_other_window =
+            encode_focus_target(412, 100, 777).expect("valid sibling window");
+        assert_ne!(external.id, same_app_other_window.id);
+
+        let own = encode_focus_target(777, 12, 777).expect("valid self target");
+        assert!(own.is_unfocus);
+
+        assert_eq!(encode_focus_target(0, 12, 777), None);
+        assert_eq!(encode_focus_target(412, 0, 777), None);
+        assert_eq!(encode_focus_target(-1, 12, 777), None);
     }
 }

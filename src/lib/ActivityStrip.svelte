@@ -1,8 +1,22 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { tick, untrack } from "svelte";
-  import { activityIntervals, breakEventLabel, breakMarkerRefreshKey, createBreakMarkerLoader, visibleAxisLabels } from "./activity-strip";
+  import {
+    activityIntervals,
+    activityStripBoundaries,
+    breakEventLabel,
+    breakMarkerRefreshKey,
+    createBreakMarkerLoader,
+    createFocusSwitchRangeLoader,
+    focusSwitchRefreshKey,
+    visibleAxisLabels
+  } from "./activity-strip";
   import type { BreakSummary } from "./break-summary";
+  import {
+    describeSwitchRhythm,
+    focusSwitchStemHeight,
+    type FocusSwitchSummary
+  } from "./focus-switches";
   import type { BreakHistoryEvent } from "./history";
   import type { RefreshState } from "./refresh-state";
   import { stripAxisTicks, type TodayActivity } from "./today-activity";
@@ -14,16 +28,30 @@
     stale: boolean;
     visible: boolean;
     breakRefresh: RefreshState<BreakSummary>;
+    focusSwitchRefresh?: RefreshState<FocusSwitchSummary>;
   };
-  let { activity, endMs, dayStartHour, stale, visible, breakRefresh }: Props = $props();
+  let {
+    activity,
+    endMs,
+    dayStartHour,
+    stale,
+    visible,
+    breakRefresh,
+    focusSwitchRefresh
+  }: Props = $props();
   let events = $state<BreakHistoryEvent[]>([]);
+  let focusSwitchBuckets = $state<number[] | null>(null);
   let markersFailed = $state(false);
   let markersLoading = $state(true);
   let focusedIndex = $state(47);
   let selectedIndex = $state<number | null>(null);
   let stripElement: HTMLDivElement;
   let readoutElement: HTMLDivElement;
-  const intervals = $derived(activityIntervals(activity, endMs, events));
+  const intervals = $derived(activityIntervals(activity, endMs, events, focusSwitchBuckets));
+  const maxSwitches = $derived(
+    intervals.reduce((max, interval) => Math.max(max, interval.focusSwitches ?? 0), 0)
+  );
+  const rhythmObservation = $derived(describeSwitchRhythm(intervals));
   const selected = $derived(selectedIndex === null ? null : intervals[selectedIndex]);
   const ticks = $derived(stripAxisTicks(activity.windowSeconds, endMs, dayStartHour));
   $effect(() => {
@@ -53,6 +81,30 @@
       void markerLoader.load(Math.max(0, endMs - activity.windowSeconds * 1_000), endMs);
     });
     return () => markerLoader.cancel();
+  });
+  const switchKey = $derived(
+    visible && !stale && focusSwitchRefresh?.status === "fresh"
+      ? focusSwitchRefreshKey(focusSwitchRefresh.data, endMs)
+      : ""
+  );
+  const switchLoader = createFocusSwitchRangeLoader(
+    (request) => invoke<number[]>("get_focus_switch_range", request),
+    (counts) => { focusSwitchBuckets = counts; },
+    () => { focusSwitchBuckets = null; }
+  );
+  $effect(() => {
+    const key = switchKey;
+    if (!key) {
+      focusSwitchBuckets = null;
+      return;
+    }
+    untrack(() => {
+      const boundaries = activityStripBoundaries(activity.windowSeconds, endMs, activity.strip.length);
+      if (boundaries.length >= 2) {
+        void switchLoader.load(boundaries);
+      }
+    });
+    return () => switchLoader.cancel();
   });
 
   function measureAxis(node: HTMLDivElement, _layout: unknown) {
@@ -126,6 +178,14 @@
         <span class="away" style={`height:${interval.away * 100}%`}></span>
         <span class="unknown" style={`height:${interval.unknown * 100}%`}></span>
       </span>
+      <span class="rhythm-track" aria-hidden="true">
+        {#if (interval.focusSwitches ?? 0) > 0}
+          <span
+            class="rhythm-stem"
+            style={`height:${focusSwitchStemHeight(interval.focusSwitches ?? 0, maxSwitches, 30)}%`}
+          ></span>
+        {/if}
+      </span>
       <span class="marker" aria-hidden="true">{interval.events.length > 0 ? "◆" : ""}</span>
     </button>
   {/each}
@@ -143,6 +203,7 @@
   <li><i class="active"></i>Active</li>
   <li><i class="away"></i>Away</li>
   <li><i class="unknown"></i>Unclassified</li>
+  <li><i class="rhythm-swatch"></i>Focus switches</li>
   <li><span>◆</span>Break outcome</li>
 </ul>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (This scrollable region needs keyboard focus to expose every recorded event.) -->
@@ -153,6 +214,9 @@
       <ul>{#each selected.events as event}<li>{breakEventLabel(event)}</li>{/each}</ul>
     {/if}
   {:else}
+    {#if rhythmObservation}
+      <p><strong>Switching rhythm</strong> · {rhythmObservation}</p>
+    {/if}
     <p>Unclassified time has no confirmed active or away reading.</p>
   {/if}
   {#if stale || breakRefresh.status === "stale" || breakRefresh.status === "unavailable" || markersFailed}
@@ -176,6 +240,30 @@
   .active { background: var(--accent); }
   .away { background: var(--away); }
   .unknown { background: repeating-linear-gradient(135deg, transparent 0 3px, var(--line) 3px 4px); }
+  .rhythm-track {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    height: 18px;
+    margin-top: 4px;
+    padding-bottom: 1px;
+    border-bottom: 1px solid var(--line);
+  }
+  .rhythm-stem {
+    width: 60%;
+    min-width: 2px;
+    border-radius: 1px 1px 0 0;
+    background: var(--ink-3);
+    transition: background-color 120ms ease;
+  }
+  .bucket.selected .rhythm-stem,
+  .bucket:hover .rhythm-stem {
+    background: var(--ink);
+  }
+  .rhythm-swatch {
+    background: var(--ink-2);
+    opacity: 0.78;
+  }
   .marker { display: block; height: 22px; line-height: 22px; font-size: 0.75rem; }
   .axis { position: relative; height: 1.7em; color: var(--ink-2); font: 0.75rem var(--mono); }
   .axis > span { position: absolute; transform: translateX(-50%); white-space: nowrap; }

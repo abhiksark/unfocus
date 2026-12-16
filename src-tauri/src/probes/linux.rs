@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use super::FocusTarget;
+#[cfg(target_os = "linux")]
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -193,6 +195,20 @@ pub(super) fn active_window_fullscreen() -> Result<bool, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn active_window_focus() -> Result<Option<FocusTarget>, String> {
+    match session_type_value().as_deref() {
+        Some(session) if session.eq_ignore_ascii_case("x11") => x11_active_window_focus(),
+        Some(session) if session.eq_ignore_ascii_case("wayland") => wayland_active_window_focus(),
+        Some(session) => Err(format!(
+            "Linux {session} sessions are unsupported; probes require a qualified X11 session"
+        )),
+        None => {
+            Err("Linux session type is unavailable; probes require XDG_SESSION_TYPE=x11".into())
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "wayland-sway"))]
 fn wayland_idle_seconds() -> Result<u64, String> {
     super::sway::idle_seconds()
@@ -203,6 +219,11 @@ fn wayland_active_window_fullscreen() -> Result<bool, String> {
     super::sway::active_window_fullscreen()
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland-sway"))]
+fn wayland_active_window_focus() -> Result<Option<FocusTarget>, String> {
+    super::sway::active_window_focus()
+}
+
 #[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
 fn wayland_idle_seconds() -> Result<u64, String> {
     Err(super::sway::wayland_feature_disabled_error())
@@ -210,6 +231,11 @@ fn wayland_idle_seconds() -> Result<u64, String> {
 
 #[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
 fn wayland_active_window_fullscreen() -> Result<bool, String> {
+    Err(super::sway::wayland_feature_disabled_error())
+}
+
+#[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
+fn wayland_active_window_focus() -> Result<Option<FocusTarget>, String> {
     Err(super::sway::wayland_feature_disabled_error())
 }
 
@@ -271,6 +297,51 @@ fn x11_active_window_fullscreen() -> Result<bool, String> {
     let states = property_values("_NET_WM_STATE", &state_reply, AtomEnum::ATOM.into())?;
 
     Ok(states.contains(&fullscreen_atom))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_active_window_focus() -> Result<Option<FocusTarget>, String> {
+    let (connection, screen_number) = connect()?;
+    let root = root(&connection, screen_number)?;
+    let active_window_atom = atom(&connection, b"_NET_ACTIVE_WINDOW")?;
+    verify_ewmh_support(&connection, root, &[active_window_atom])?;
+
+    let active_window_reply = connection
+        .get_property(false, root, active_window_atom, AtomEnum::WINDOW, 0, 1)
+        .map_err(|error| format!("active-window query failed: {error}"))?
+        .reply()
+        .map_err(|error| format!("active-window reply failed: {error}"))?;
+    let active_windows = property_values(
+        "_NET_ACTIVE_WINDOW",
+        &active_window_reply,
+        AtomEnum::WINDOW.into(),
+    )?;
+    if active_windows.len() != 1 {
+        return Err("_NET_ACTIVE_WINDOW must contain exactly one window".into());
+    }
+    let active_window = active_windows[0];
+    if active_window == 0 {
+        return Ok(None);
+    }
+
+    let is_unfocus =
+        x11_window_pid(&connection, active_window).is_some_and(|pid| pid == std::process::id());
+    Ok(Some(FocusTarget {
+        id: u64::from(active_window),
+        is_unfocus,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_pid(connection: &RustConnection, window: Window) -> Option<u32> {
+    let pid_atom = atom(connection, b"_NET_WM_PID").ok()?;
+    let reply = connection
+        .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let values = property_values("_NET_WM_PID", &reply, AtomEnum::CARDINAL.into()).ok()?;
+    values.first().copied()
 }
 
 #[cfg(test)]

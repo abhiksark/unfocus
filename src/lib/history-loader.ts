@@ -12,6 +12,7 @@ import {
 export type HistoryPageFetcher = {
   getActivityRange: (request: { boundaries: number[] }) => Promise<ActivityRangeBucket[]>;
   getBreakRange: (request: { startMs: number; endMs: number }) => Promise<BreakHistoryEvent[]>;
+  getFocusSwitchRange?: (request: { boundaries: number[] }) => Promise<number[]>;
 };
 
 export type HistoryLoadResult = "applied" | "failed" | "stale";
@@ -55,12 +56,19 @@ export function createHistoryDayLoader(
   return async (request, dailyBucket) => {
     const loadGeneration = (generation += 1);
     try {
-      const [hourly, breaks] = await Promise.all([
+      const [hourly, breaks, hourlySwitches] = await Promise.all([
         fetcher.getActivityRange({ boundaries: request.hourBoundariesMs }),
-        fetcher.getBreakRange({ startMs: request.startMs, endMs: request.endMs })
+        fetcher.getBreakRange({ startMs: request.startMs, endMs: request.endMs }),
+        fetcher.getFocusSwitchRange
+          ? fetcher
+              .getFocusSwitchRange({ boundaries: request.hourBoundariesMs })
+              .catch(() => undefined)
+          : Promise.resolve(undefined)
       ]);
       if (loadGeneration !== generation) return "stale";
-      apply(materializeHistoryPage(request, [dailyBucket], hourly, breaks).days[0]);
+      apply(
+        materializeHistoryPage(request, [dailyBucket], hourly, breaks, hourlySwitches).days[0]
+      );
       return "applied";
     } catch (error) {
       if (loadGeneration !== generation) return "stale";

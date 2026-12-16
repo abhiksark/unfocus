@@ -28,10 +28,22 @@ pub(crate) enum ProbeReading<T> {
     Failed(String),
 }
 
+/// Opaque OS-level focus identity for transition detection only.
+///
+/// Never stores window titles, application names, or URLs. `is_unfocus` marks
+/// windows belonging to this Unfocus process so overlays, cues, and the tray
+/// panel do not inflate user focus-switch counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusTarget {
+    pub(crate) id: u64,
+    pub(crate) is_unfocus: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProbeSnapshot {
     pub(crate) idle_seconds: ProbeReading<u64>,
     pub(crate) active_window_fullscreen: ProbeReading<bool>,
+    pub(crate) active_window_focus: ProbeReading<Option<FocusTarget>>,
 }
 
 #[cfg(test)]
@@ -40,6 +52,7 @@ impl ProbeSnapshot {
         Self {
             idle_seconds: ProbeReading::Pending,
             active_window_fullscreen: ProbeReading::Pending,
+            active_window_focus: ProbeReading::Pending,
         }
     }
 
@@ -47,6 +60,7 @@ impl ProbeSnapshot {
         Self {
             idle_seconds: ProbeReading::Available(idle_seconds),
             active_window_fullscreen: ProbeReading::Available(active_window_fullscreen),
+            active_window_focus: ProbeReading::Pending,
         }
     }
 
@@ -54,6 +68,7 @@ impl ProbeSnapshot {
         Self {
             idle_seconds: ProbeReading::Failed(idle_error.to_owned()),
             active_window_fullscreen: ProbeReading::Failed(fullscreen_error.to_owned()),
+            active_window_focus: ProbeReading::Failed("focus probe unavailable".to_owned()),
         }
     }
 }
@@ -165,6 +180,7 @@ impl<T: Clone> CachedProbe<T> {
 struct ProbeCacheInner {
     idle_seconds: CachedProbe<u64>,
     active_window_fullscreen: CachedProbe<bool>,
+    active_window_focus: CachedProbe<Option<FocusTarget>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -197,6 +213,17 @@ impl ProbeCache {
                     ProbeCache::update_fullscreen,
                 );
             })?;
+        let focus_cache = cache.clone();
+        std::thread::Builder::new()
+            .name("unfocus-focus-probe".into())
+            .spawn(move || {
+                run_probe_worker(
+                    focus_cache,
+                    "focus",
+                    platform_probe::active_window_focus,
+                    ProbeCache::update_focus,
+                );
+            })?;
         Ok(cache)
     }
 
@@ -218,6 +245,15 @@ impl ProbeCache {
         }
     }
 
+    fn update_focus(&self, reading: Result<Option<FocusTarget>, String>, now: Instant) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.active_window_focus = CachedProbe {
+                reading: Some(reading),
+                updated_at: Some(now),
+            };
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn update_idle_for_test(&self, reading: Result<u64, String>, now: Instant) {
         self.update_idle(reading, now);
@@ -232,13 +268,15 @@ impl ProbeCache {
             let error = "probe cache lock is poisoned".to_owned();
             return ProbeSnapshot {
                 idle_seconds: ProbeReading::Failed(error.clone()),
-                active_window_fullscreen: ProbeReading::Failed(error),
+                active_window_fullscreen: ProbeReading::Failed(error.clone()),
+                active_window_focus: ProbeReading::Failed(error),
             };
         };
 
         ProbeSnapshot {
             idle_seconds: inner.idle_seconds.read(now, "idle"),
             active_window_fullscreen: inner.active_window_fullscreen.read(now, "fullscreen"),
+            active_window_focus: inner.active_window_focus.read(now, "focus"),
         }
     }
 }
@@ -279,21 +317,23 @@ fn run_probe_worker<T>(
 
 #[cfg(target_os = "linux")]
 mod platform_probe {
-    pub(super) use super::linux::{active_window_fullscreen, idle_seconds};
+    pub(super) use super::linux::{active_window_focus, active_window_fullscreen, idle_seconds};
 }
 
 #[cfg(target_os = "macos")]
 mod platform_probe {
-    pub(super) use super::macos::{active_window_fullscreen, idle_seconds};
+    pub(super) use super::macos::{active_window_focus, active_window_fullscreen, idle_seconds};
 }
 
 #[cfg(target_os = "windows")]
 mod platform_probe {
-    pub(super) use super::windows::{active_window_fullscreen, idle_seconds};
+    pub(super) use super::windows::{active_window_focus, active_window_fullscreen, idle_seconds};
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod platform_probe {
+    use super::FocusTarget;
+
     pub(super) fn idle_seconds() -> Result<u64, String> {
         Err(format!(
             "no idle probe is implemented for {}",
@@ -304,6 +344,13 @@ mod platform_probe {
     pub(super) fn active_window_fullscreen() -> Result<bool, String> {
         Err(format!(
             "no fullscreen probe is implemented for {}",
+            std::env::consts::OS
+        ))
+    }
+
+    pub(super) fn active_window_focus() -> Result<Option<FocusTarget>, String> {
+        Err(format!(
+            "no focus probe is implemented for {}",
             std::env::consts::OS
         ))
     }
@@ -321,14 +368,24 @@ mod tests {
         let pending = cache.snapshot_at(updated_at);
         assert_eq!(pending.idle_seconds, ProbeReading::Pending);
         assert_eq!(pending.active_window_fullscreen, ProbeReading::Pending);
+        assert_eq!(pending.active_window_focus, ProbeReading::Pending);
 
+        let target = FocusTarget {
+            id: 42,
+            is_unfocus: false,
+        };
         cache.update_idle(Ok(7), updated_at);
         cache.update_fullscreen(Ok(true), updated_at);
+        cache.update_focus(Ok(Some(target)), updated_at);
         let fresh = cache.snapshot_at(updated_at + PROBE_STALE_AFTER);
         assert_eq!(fresh.idle_seconds, ProbeReading::Available(7));
         assert_eq!(
             fresh.active_window_fullscreen,
             ProbeReading::Available(true)
+        );
+        assert_eq!(
+            fresh.active_window_focus,
+            ProbeReading::Available(Some(target))
         );
 
         let stale = cache.snapshot_at(updated_at + PROBE_STALE_AFTER + Duration::from_millis(1));
@@ -339,6 +396,10 @@ mod tests {
         assert_eq!(
             stale.active_window_fullscreen,
             ProbeReading::Failed("fullscreen probe result is stale".into())
+        );
+        assert_eq!(
+            stale.active_window_focus,
+            ProbeReading::Failed("focus probe result is stale".into())
         );
     }
 

@@ -5,6 +5,7 @@
 //! monitor it occupies (`rcMonitor`, not the work area), so maximized
 //! work-area windows are not reported as fullscreen.
 
+use super::FocusTarget;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{FALSE, HWND, RECT},
@@ -13,7 +14,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
         WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+            GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible,
         },
     },
 };
@@ -105,6 +107,43 @@ pub(super) fn active_window_fullscreen() -> Result<bool, String> {
     let window = window_rect(hwnd)?;
     let monitor = monitor_rect_for_window(hwnd)?;
     Ok(window_covers_monitor(window, monitor))
+}
+
+fn focus_target_from_hwnd_and_pid(
+    hwnd_raw: usize,
+    owner_pid: u32,
+    self_pid: u32,
+) -> Option<FocusTarget> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    Some(FocusTarget {
+        id: hwnd_raw as u64,
+        is_unfocus: owner_pid != 0 && owner_pid == self_pid,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn active_window_focus() -> Result<Option<FocusTarget>, String> {
+    // SAFETY: GetForegroundWindow returns a handle or null; no ownership.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: IsWindowVisible / IsIconic accept any HWND; null already excluded.
+    if unsafe { IsWindowVisible(hwnd) } == FALSE || unsafe { IsIconic(hwnd) } != FALSE {
+        return Ok(None);
+    }
+    let mut owner_pid: u32 = 0;
+    // SAFETY: `owner_pid` is a valid out pointer for a non-null HWND.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut owner_pid);
+    }
+    Ok(focus_target_from_hwnd_and_pid(
+        hwnd as usize,
+        owner_pid,
+        std::process::id(),
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -283,5 +322,17 @@ mod tests {
             bottom: 0,
         };
         assert!(!window_covers_monitor(empty, monitor));
+    }
+
+    #[test]
+    fn windows_focus_target_handles_null_and_self_pid() {
+        assert_eq!(focus_target_from_hwnd_and_pid(0, 123, 456), None);
+        let external = focus_target_from_hwnd_and_pid(0x1024, 123, 456).expect("valid hwnd");
+        assert_eq!(external.id, 0x1024);
+        assert!(!external.is_unfocus);
+
+        let own = focus_target_from_hwnd_and_pid(0x2048, 456, 456).expect("valid self hwnd");
+        assert_eq!(own.id, 0x2048);
+        assert!(own.is_unfocus);
     }
 }

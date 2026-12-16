@@ -4,6 +4,7 @@ import {
   type BreakSummary
 } from "./break-summary";
 import { DEFAULT_DAY_START_HOUR } from "./day-start";
+import { formatFocusSwitchCount } from "./focus-switches";
 import { formatActivityDuration } from "./today-activity";
 
 export const HISTORY_PAGE_DAYS = 30;
@@ -108,12 +109,14 @@ export type HistoryHourSlot = HistoryHourSlotRequest & {
   activeMs: number;
   afkMs: number;
   longestActiveMs: number;
+  focusSwitches: number;
   kind: HistoryActivityKind;
   breakMarkers: BreakHistoryEvent[];
 };
 
 export type HistoryDay = Omit<HistoryDayRequest, "hourSlots"> & {
   totals: HistoryTotals;
+  focusSwitches: number;
   breakCounts: HistoryBreakCount[];
   hourSlots: HistoryHourSlot[];
 };
@@ -223,12 +226,21 @@ export function moveHistoryHourFocus(
 }
 
 export function historyHourDetailLabel(
-  slot: Pick<HistoryHourSlot, "label" | "activeMs" | "afkMs" | "longestActiveMs">
+  slot: Pick<HistoryHourSlot, "label" | "activeMs" | "afkMs" | "longestActiveMs"> & {
+    focusSwitches?: number;
+  }
 ): string {
   const activeLabel = formatActivityDuration(slot.activeMs / 1_000);
   const afkLabel = formatActivityDuration(slot.afkMs / 1_000);
   const longestLabel = formatActivityDuration(slot.longestActiveMs / 1_000);
-  return `${slot.label}: ${activeLabel} active, ${afkLabel} away, ${longestLabel} longest stretch`;
+  const base = `${slot.label}: ${activeLabel} active, ${afkLabel} away, ${longestLabel} longest stretch`;
+  const switches =
+    typeof slot.focusSwitches === "number" &&
+    Number.isFinite(slot.focusSwitches) &&
+    slot.focusSwitches > 0
+      ? Math.floor(slot.focusSwitches)
+      : 0;
+  return switches > 0 ? `${base}, ${formatFocusSwitchCount(switches)}` : base;
 }
 
 export function moveHistoryGridFocus(
@@ -589,7 +601,8 @@ export function materializeHistoryPage(
   request: HistoryPageRequest,
   dailyBuckets: ActivityRangeBucket[],
   hourlyBuckets: ActivityRangeBucket[],
-  breakEvents: BreakHistoryEvent[]
+  breakEvents: BreakHistoryEvent[],
+  hourlyFocusSwitches?: number[]
 ): HistoryPage {
   if (dailyBuckets.length !== request.days.length) {
     throw new RangeError(
@@ -603,6 +616,9 @@ export function materializeHistoryPage(
       }`
     );
   }
+  const hasFocusSwitches =
+    Array.isArray(hourlyFocusSwitches) &&
+    hourlyFocusSwitches.length === request.hourBoundariesMs.length - 1;
 
   const filteredEvents = breakEvents
     .filter(
@@ -625,11 +641,18 @@ export function materializeHistoryPage(
         (longest, bucket) => Math.max(longest, bucket.longestActiveMs),
         0
       );
+      const focusSwitches = hasFocusSwitches
+        ? slot.bucketIndexes.reduce((total, bucketIndex) => {
+            const raw = hourlyFocusSwitches[bucketIndex];
+            return total + (Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0);
+          }, 0)
+        : 0;
       return {
         ...slot,
         activeMs,
         afkMs,
         longestActiveMs,
+        focusSwitches,
         kind: activityKind(activeMs, afkMs),
         breakMarkers: dayEvents.filter(
           (event) =>
@@ -638,10 +661,12 @@ export function materializeHistoryPage(
         )
       };
     });
+    const dayFocusSwitches = hourSlots.reduce((total, slot) => total + slot.focusSwitches, 0);
 
     return {
       ...day,
       totals,
+      focusSwitches: dayFocusSwitches,
       breakCounts: breakCounts(dayEvents),
       hourSlots
     };

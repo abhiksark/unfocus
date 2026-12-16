@@ -59,6 +59,7 @@
     type ReminderStatus
   } from "$lib/reminder-status";
   import type { BreakSummary } from "$lib/break-summary";
+  import type { FocusSwitchSummary } from "$lib/focus-switches";
   import {
     createRefreshGenerationGuard,
     createRequestSequence,
@@ -178,6 +179,13 @@
   let breakRecoveryError = $state<ReflectionRecoveryError>(null);
   const breakRefreshGeneration = createRefreshGenerationGuard();
   const breakRequests = createRequestSequence();
+  let focusSwitchResource = $state<ReflectionResource<FocusSwitchSummary>>(
+    initialReflectionResource()
+  );
+  let focusSwitchRecoveryPending = $state<"retry" | "startNew" | null>(null);
+  let focusSwitchRecoveryError = $state<ReflectionRecoveryError>(null);
+  const focusSwitchRefreshGeneration = createRefreshGenerationGuard();
+  const focusSwitchRequests = createRequestSequence();
 
   function errorMessage(value: unknown): string {
     return value instanceof Error ? value.message : String(value);
@@ -316,14 +324,16 @@
       reminderActionPending ||
       activityRecoveryPending ||
       breakRecoveryPending ||
+      focusSwitchRecoveryPending ||
       settingsOperationPending
     ) return;
     refreshing = true;
     const reminderGeneration = reminderRefreshGeneration;
     const activityGeneration = activityRefreshGeneration.capture();
     const breakGeneration = breakRefreshGeneration.capture();
+    const focusSwitchGeneration = focusSwitchRefreshGeneration.capture();
     const settingsGeneration = settingsRefreshGeneration.capture();
-    const [diagnostics, reminder, activity, breaks, visible] = await Promise.all([
+    const [diagnostics, reminder, activity, breaks, focusSwitches, visible] = await Promise.all([
       requestDiagnostics(),
       settleLatestRequest(reminderRequests, () =>
         invoke<ReminderStatus>("get_reminder_status")
@@ -334,6 +344,9 @@
       settleLatestRequest(breakRequests, () =>
         invoke<LocalSnapshot<BreakSummary>>("get_break_summary")
       ),
+      settleLatestRequest(focusSwitchRequests, () =>
+        invoke<LocalSnapshot<FocusSwitchSummary>>("get_focus_switch_summary")
+      ),
       getCurrentWindow().isVisible().catch(() => false)
     ]);
     dashboardVisible = visible && document.visibilityState === "visible";
@@ -342,6 +355,7 @@
       diagnostics.latest &&
       activityRefreshGeneration.isCurrent(activityGeneration) &&
       breakRefreshGeneration.isCurrent(breakGeneration) &&
+      focusSwitchRefreshGeneration.isCurrent(focusSwitchGeneration) &&
       settingsRefreshGeneration.isCurrent(settingsGeneration);
     publishDiagnostics(diagnostics, diagnosticsCurrent);
 
@@ -400,7 +414,58 @@
         errorMessage(breaks.settled.reason)
       );
     }
+
+    const focusSwitchCurrent =
+      focusSwitches.latest &&
+      focusSwitchRefreshGeneration.isCurrent(focusSwitchGeneration) &&
+      focusSwitchRecoveryPending === null;
+    if (focusSwitchCurrent && focusSwitches.settled.status === "fulfilled") {
+      focusSwitchResource = applyReflectionSnapshot(
+        focusSwitches.settled.value,
+        "Local focus-switch storage is unavailable."
+      );
+      focusSwitchRecoveryError = recoveryErrorAfterReflectionPoll(
+        focusSwitchRecoveryError,
+        focusSwitchResource
+      );
+    } else if (focusSwitchCurrent && focusSwitches.settled.status === "rejected") {
+      focusSwitchResource = applyReflectionFailure(
+        focusSwitchResource,
+        errorMessage(focusSwitches.settled.reason)
+      );
+    }
     refreshing = false;
+  }
+
+  async function recoverFocusSwitches(action: "retry" | "startNew") {
+    if (focusSwitchRecoveryPending) return;
+    focusSwitchRecoveryPending = action;
+    focusSwitchRecoveryError = null;
+    focusSwitchRefreshGeneration.invalidate();
+    try {
+      const command = await settleLatestRequest(focusSwitchRequests, () =>
+        invoke<StorageLoadHealth>(
+          action === "retry" ? "retry_focus_switch_history" : "start_new_focus_switch_history"
+        )
+      );
+      if (!command.latest || command.settled.status === "rejected") {
+        focusSwitchRecoveryError = "operation";
+        return;
+      }
+      const followUp = await settleLatestRequest(focusSwitchRequests, () =>
+        invoke<LocalSnapshot<FocusSwitchSummary>>("get_focus_switch_summary")
+      );
+      if (followUp.latest && followUp.settled.status === "fulfilled") {
+        focusSwitchResource = applyReflectionSnapshot(
+          followUp.settled.value,
+          "Local focus-switch storage is unavailable."
+        );
+      } else {
+        focusSwitchRecoveryError = "followUp";
+      }
+    } finally {
+      focusSwitchRecoveryPending = null;
+    }
   }
 
   async function recoverActivity(action: "retry" | "startNew") {
@@ -1060,6 +1125,7 @@
     {report}
     {activityResource}
     {breakResource}
+    {focusSwitchResource}
     {diagnosticsError}
     {diagnosticsCurrentSuccessful}
     {overlayError}
@@ -1121,6 +1187,10 @@
       breakStorageHealth={breakResource.storageHealth}
       {breakRecoveryPending}
       {breakRecoveryError}
+      focusSwitchRefresh={focusSwitchResource.refresh}
+      focusSwitchStorageHealth={focusSwitchResource.storageHealth}
+      {focusSwitchRecoveryPending}
+      {focusSwitchRecoveryError}
       {dayStartHour}
       onDayStartChange={setDayStartHour}
       {savedSettings}
@@ -1165,6 +1235,8 @@
       onStartNewActivity={() => void recoverActivity("startNew")}
       onRetryBreakHistory={() => void recoverBreakHistory("retry")}
       onStartNewBreakHistory={() => void recoverBreakHistory("startNew")}
+      onRetryFocusSwitchHistory={() => void recoverFocusSwitches("retry")}
+      onStartNewFocusSwitchHistory={() => void recoverFocusSwitches("startNew")}
     />
   </div>
   {#if historyMounted}
