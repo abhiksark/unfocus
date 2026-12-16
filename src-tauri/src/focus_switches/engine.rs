@@ -59,7 +59,8 @@ pub(crate) struct FocusObserveInput<'a> {
     pub(crate) whisper_allowed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DriftWhisperTrigger {
     pub(crate) target_label: String,
     pub(crate) minutes_left: u32,

@@ -82,7 +82,6 @@ impl FocusSwitchHandle {
         outcome.trigger
     }
 
-    #[allow(dead_code)] // Wired into BreakOverlay initialization_script in Task 3.
     pub(crate) fn return_anchor_payload(&self) -> Option<BreakReturnAnchor> {
         let Ok(storage) = self.inner.lock() else {
             return None;

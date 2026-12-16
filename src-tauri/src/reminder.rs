@@ -1999,6 +1999,7 @@ impl ReminderScheduler {
         #[cfg(target_os = "macos")]
         self.process_manual_preparation(now, wall_now);
         let snapshot = self.snapshot_and_reconcile_cue(now, wall_now, &probes);
+        self.observe_focus(&probes, &snapshot);
         self.context.tray_status.publish(snapshot.clone());
         Self::respond_to_request(request, action_result, snapshot);
     }
@@ -2042,8 +2043,27 @@ impl ReminderScheduler {
         let probes = self.context.probe_cache.snapshot();
         let now_ms = epoch_ms(SystemTime::now());
         observe_activity_snapshot(&self.context.activity_tracker, now_ms, &probes);
-        observe_focus_snapshot(&self.context.focus_switches, now_ms, &probes);
         probes
+    }
+
+    fn observe_focus(&self, probes: &ProbeSnapshot, snapshot: &TraySnapshot) {
+        let context = focus_observation_context(
+            self.runtime.timer(),
+            snapshot,
+            self.context.overlay_controller.has_active_run(),
+            probes,
+        );
+        let now = SystemTime::now();
+        if let Some(trigger) =
+            observe_focus_snapshot(&self.context.focus_switches, epoch_ms(now), probes, context)
+        {
+            self.context.pre_break_cue_controller.show_drift_whisper(
+                &self.context.app,
+                &trigger,
+                context.overlay_active,
+                now,
+            );
+        }
     }
 
     fn rebase_after_clock_discontinuity(&mut self, now: Duration, wall_now: SystemTime) {
@@ -2363,24 +2383,60 @@ fn observe_activity_snapshot(
     }
 }
 
-fn observe_focus_snapshot(focus_switches: &FocusSwitchHandle, now_ms: u64, probes: &ProbeSnapshot) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FocusObservationContext {
+    work_minutes: u64,
+    overlay_active: bool,
+    whisper_allowed: bool,
+}
+
+fn focus_observation_context(
+    timer: Option<&ReminderTimer>,
+    snapshot: &TraySnapshot,
+    overlay_active: bool,
+    probes: &ProbeSnapshot,
+) -> FocusObservationContext {
+    let work_minutes = timer.map_or_else(
+        || ReminderSettings::default().work_minutes,
+        |timer| timer.settings.work_minutes,
+    );
+    let whisper_allowed = timer.is_some()
+        && !overlay_active
+        && snapshot.phase == TrayPhase::Working
+        && snapshot
+            .remaining_milliseconds
+            .is_some_and(|remaining| remaining > CUE_LEAD_MILLISECONDS)
+        && probes.active_window_fullscreen != ProbeReading::Available(true);
+    FocusObservationContext {
+        work_minutes,
+        overlay_active,
+        whisper_allowed,
+    }
+}
+
+fn observe_focus_snapshot(
+    focus_switches: &FocusSwitchHandle,
+    now_ms: u64,
+    probes: &ProbeSnapshot,
+    context: FocusObservationContext,
+) -> Option<crate::focus_switches::DriftWhisperTrigger> {
     let idle = match &probes.idle_seconds {
         ProbeReading::Available(idle_seconds) => Some(*idle_seconds),
         ProbeReading::Pending | ProbeReading::Failed(_) => None,
     };
     let focus = match &probes.active_window_focus {
-        ProbeReading::Pending => return,
+        ProbeReading::Pending => return None,
         ProbeReading::Available(target) => Some(target.as_ref()),
         ProbeReading::Failed(_) => None,
     };
-    let _ = focus_switches.observe(FocusObserveInput {
+    focus_switches.observe(FocusObserveInput {
         now_ms,
         focus,
         idle_seconds: idle,
-        work_minutes: 20,
-        overlay_active: false,
-        whisper_allowed: false,
-    });
+        work_minutes: context.work_minutes,
+        overlay_active: context.overlay_active,
+        whisper_allowed: context.whisper_allowed,
+    })
 }
 
 pub(crate) struct ReminderReflectionHandles {
@@ -2692,6 +2748,144 @@ mod tests {
             ActivityProbeStatus::Available
         );
         assert_eq!(available_summary.current_kind, Some(ActivityKind::Active));
+    }
+
+    #[test]
+    fn focus_observation_context_enforces_timer_phase_cue_lead_and_fullscreen_gates() {
+        let mut timer = ReminderTimer::new(Duration::ZERO, settings(15, 20), UNIX_EPOCH);
+        let probes = ProbeSnapshot::available(0, false);
+
+        // Working well before the 60s cue lead window -> whisper allowed, live work_minutes passed.
+        let working_snapshot = timer.tray_snapshot(Duration::from_secs(60), UNIX_EPOCH, 0, false);
+        assert_eq!(
+            focus_observation_context(Some(&timer), &working_snapshot, false, &probes),
+            FocusObservationContext {
+                work_minutes: 15,
+                overlay_active: false,
+                whisper_allowed: true,
+            }
+        );
+
+        // Exactly at 60s lead boundary (60_000 ms remaining) -> whisper suppressed.
+        let at_lead = timer.tray_snapshot(Duration::from_secs(14 * 60), UNIX_EPOCH, 0, false);
+        assert!(!focus_observation_context(Some(&timer), &at_lead, false, &probes).whisper_allowed);
+
+        // Just outside 60s lead boundary (60_001 ms remaining) -> whisper allowed.
+        let before_lead = timer.tray_snapshot(
+            Duration::from_secs(14 * 60) - Duration::from_millis(1),
+            UNIX_EPOCH,
+            0,
+            false,
+        );
+        assert!(
+            focus_observation_context(Some(&timer), &before_lead, false, &probes).whisper_allowed
+        );
+
+        // Overlay active -> overlay_active propagated and whisper suppressed.
+        assert_eq!(
+            focus_observation_context(Some(&timer), &working_snapshot, true, &probes),
+            FocusObservationContext {
+                work_minutes: 15,
+                overlay_active: true,
+                whisper_allowed: false,
+            }
+        );
+
+        // Fullscreen confirmed active -> whisper suppressed.
+        let fullscreen_probes = ProbeSnapshot::available(0, true);
+        assert!(
+            !focus_observation_context(Some(&timer), &working_snapshot, false, &fullscreen_probes)
+                .whisper_allowed
+        );
+
+        // Failed fullscreen probe -> fails open, does not suppress whisper.
+        let failed_fs_probes = ProbeSnapshot::failed("idle ok", "probe failed");
+        assert!(
+            focus_observation_context(Some(&timer), &working_snapshot, false, &failed_fs_probes)
+                .whisper_allowed
+        );
+
+        // Paused phase -> whisper suppressed.
+        timer.pause(Duration::from_secs(120));
+        let paused_snapshot = timer.tray_snapshot(Duration::from_secs(120), UNIX_EPOCH, 0, false);
+        assert!(
+            !focus_observation_context(Some(&timer), &paused_snapshot, false, &probes)
+                .whisper_allowed
+        );
+
+        // Break phase -> whisper suppressed even if overlay_active is false (e.g., fullscreen suppress).
+        timer.resume(Duration::from_secs(125), UNIX_EPOCH);
+        assert!(timer.take_break_now(Duration::from_secs(130)));
+        let break_snapshot = timer.tray_snapshot(Duration::from_secs(130), UNIX_EPOCH, 0, false);
+        assert!(
+            !focus_observation_context(Some(&timer), &break_snapshot, false, &probes)
+                .whisper_allowed
+        );
+
+        // Unavailable timer -> defaults to 20m work_minutes and whisper suppressed.
+        let unavailable = TraySnapshot::unavailable();
+        assert_eq!(
+            focus_observation_context(None, &unavailable, false, &probes),
+            FocusObservationContext {
+                work_minutes: 20,
+                overlay_active: false,
+                whisper_allowed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn observe_focus_snapshot_passes_work_minutes_and_returns_drift_trigger() {
+        let directory = TestDirectory::new();
+        let focus_switches = FocusSwitchHandle::initialize_at(&directory.path, 1_000);
+        focus_switches
+            .save_preferences(
+                crate::focus_switches::FocusPreferencesInput {
+                    daily_goal_blocks: 4,
+                    drift_whisper_enabled: true,
+                    anchor_task: "Ship auth".into(),
+                    anchor_apps: vec!["VS Code".into()],
+                    tz_offset_minutes: 0,
+                    day_start_hour: 0,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let probes = ProbeSnapshot {
+            idle_seconds: ProbeReading::Available(0),
+            active_window_fullscreen: ProbeReading::Available(false),
+            active_window_focus: ProbeReading::Available(Some(crate::probes::FocusTarget {
+                id: 1,
+                is_unfocus: false,
+                app_name: Some("Slack".into()),
+            })),
+        };
+        let context = FocusObservationContext {
+            work_minutes: 10,
+            overlay_active: false,
+            whisper_allowed: true,
+        };
+
+        assert_eq!(
+            observe_focus_snapshot(&focus_switches, 1_000, &probes, context),
+            None
+        );
+        // Step through 20s off-anchor grace + 180s continuous drift in <=60s increments.
+        assert_eq!(
+            observe_focus_snapshot(&focus_switches, 25_000, &probes, context),
+            None
+        );
+        for step in [70_000, 120_000, 170_000] {
+            assert_eq!(
+                observe_focus_snapshot(&focus_switches, step, &probes, context),
+                None
+            );
+        }
+        let trigger = observe_focus_snapshot(&focus_switches, 206_000, &probes, context)
+            .expect("sustained off-anchor drift should emit whisper trigger");
+        assert_eq!(trigger.target_label, "Ship auth");
+        assert_eq!(trigger.minutes_left, 10);
     }
 
     #[test]
