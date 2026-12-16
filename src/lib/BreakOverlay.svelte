@@ -19,6 +19,7 @@
     breakScenePeriodForRun,
     breakScenePhase
   } from "$lib/break-scene";
+  import { formatBreakReturnLine, readWindowBreakReturnAnchor } from "$lib/focus-switches";
   import { isOverlayDismissShortcut } from "$lib/overlay-shortcut";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
@@ -65,6 +66,7 @@
   let actionPending = $state(false);
   let actionError = $state<string | null>(null);
   let syncError = $state<string | null>(null);
+  let returnLine = $state<string | null>(null);
   let recoveryTimer: number | undefined;
   let artworkElement: HTMLImageElement;
 
@@ -153,6 +155,7 @@
   }
 
   onMount(() => {
+    returnLine = formatBreakReturnLine(readWindowBreakReturnAnchor(window));
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     let timer: number | undefined;
@@ -254,6 +257,9 @@
         </h1>
       {/key}
     </div>
+    {#if (finalSeconds || complete) && returnLine}
+      <p class="return-anchor" data-type-role="ui">{returnLine}</p>
+    {/if}
     <p class="guidance" data-type-role="ui">
       {complete
         ? "Notice how your eyes feel before returning."
@@ -528,6 +534,19 @@
     animation-delay: calc(1550ms - var(--presentation-offset));
   }
 
+  .return-anchor {
+    max-width: 55ch;
+    margin: 14px 0 0;
+    color: var(--warn);
+    font-size: clamp(0.84rem, 1.08vw, 1rem);
+    font-weight: 500;
+    line-height: 1.45;
+    text-wrap: balance;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+    opacity: 0;
+    animation: supporting-reveal 600ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
   .timer {
     display: flex;
     flex-direction: column;
@@ -759,6 +778,10 @@
       margin-top: 10px;
     }
 
+    .return-anchor {
+      margin-top: 8px;
+    }
+
     .eyebrow {
       margin-bottom: 12px;
     }
@@ -817,6 +840,7 @@
 
     .message,
     .guidance,
+    .return-anchor,
     .timer-digits,
     .eyebrow,
     .wordmark,
@@ -839,6 +863,7 @@
     .break-content,
     .heading-stage,
     .guidance,
+    .return-anchor,
     .timer,
     .overlay-controls {
       opacity: 1;

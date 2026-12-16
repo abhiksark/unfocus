@@ -5,7 +5,9 @@ import {
   preBreakCueAnimationDelayMs,
   preBreakCuePlatformFromNativeContext,
   preBreakCuePresentation,
+  preBreakCuePresentationFromRemaining,
   preBreakCueRingProgress,
+  preBreakCueSkipAvailable,
   preBreakCueViewFromPresentation
 } from "./pre-break-cue";
 
@@ -201,5 +203,67 @@ describe("pre-break cue", () => {
     expect(source).toContain('class="ring-progress"');
     expect(notchRules).toContain("background: #000000");
     expect(notchRules).toContain("font-variant-numeric: tabular-nums");
+  });
+
+  test("shows drift whisper immediately and retracts during the final 350ms without skip interactivity", () => {
+    expect(preBreakCuePresentationFromRemaining(5_000, "drift")).toEqual({
+      stage: "horizon",
+      secondsLeft: 5,
+      visible: true
+    });
+    expect(preBreakCuePresentationFromRemaining(351, "drift")).toEqual({
+      stage: "horizon",
+      secondsLeft: 1,
+      visible: true
+    });
+    expect(preBreakCuePresentationFromRemaining(350, "drift")).toEqual({
+      stage: "handoff",
+      secondsLeft: 1,
+      visible: true
+    });
+    expect(preBreakCuePresentationFromRemaining(0, "drift")).toEqual({
+      stage: "handoff",
+      secondsLeft: 0,
+      visible: true
+    });
+    expect(preBreakCueAnimationDelayMs(4_250, "drift")).toBe(-750);
+    expect(preBreakCueRingProgress(5_000, "drift")).toBe(1);
+    expect(preBreakCueRingProgress(350, "drift")).toBe(0);
+
+    for (const remainingMs of [5_000, 3_000, 1_000, 351, 350, 0]) {
+      expect(preBreakCueSkipAvailable(remainingMs, "drift")).toBe(false);
+    }
+
+    expect(
+      preBreakCueViewFromPresentation(
+        "macos",
+        preBreakCuePresentationFromRemaining(3_000, "drift"),
+        "drift"
+      )
+    ).toEqual({
+      surface: "notch",
+      title: null,
+      support: null,
+      countdown: null
+    });
+    expect(
+      preBreakCueViewFromPresentation(
+        "linux",
+        preBreakCuePresentationFromRemaining(3_000, "drift"),
+        "drift"
+      ).surface
+    ).toBe("pill");
+  });
+
+  test("renders warm-amber drift whisper wings without skip controls and return anchor on BreakOverlay", async () => {
+    const cueSource = await Bun.file(new URL("./PreBreakCue.svelte", import.meta.url)).text();
+    expect(cueSource).toContain("readWindowDriftWhisper");
+    expect(cueSource).toContain("stroke: var(--warn)");
+    expect(cueSource).toContain('mode !== "scheduled"');
+
+    const overlaySource = await Bun.file(new URL("./BreakOverlay.svelte", import.meta.url)).text();
+    expect(overlaySource).toContain("readWindowBreakReturnAnchor");
+    expect(overlaySource).toContain("formatBreakReturnLine");
+    expect(overlaySource).toContain('class="return-anchor"');
   });
 });

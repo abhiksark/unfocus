@@ -1,9 +1,26 @@
 /**
- * Observe-only focus-switch summary formatting (no app names, titles, or scores).
+ * Local-first focus state, horizon formatting, draft protection, and window payload helpers.
  */
 
 import type { RefreshState } from "./refresh-state";
 import { formatActivityDuration } from "./today-activity";
+
+export type FocusLiveState = "steady" | "drifting" | "held" | "idle";
+
+export type ParkedImpulse = {
+  id: number;
+  text: string;
+  createdAtMs: number;
+};
+
+export type FocusPreferencesInput = {
+  dailyGoalBlocks: number;
+  driftWhisperEnabled: boolean;
+  anchorTask: string;
+  anchorApps: string[];
+  tzOffsetMinutes: number;
+  dayStartHour: number;
+};
 
 export type FocusSwitchSummary = {
   windowLabel: string;
@@ -11,11 +28,274 @@ export type FocusSwitchSummary = {
   lastDaySwitches: number;
   lastWeekSwitches: number;
   probeAvailable: boolean;
+  focusState: FocusLiveState;
+  currentApp: string | null;
+  recentApps: string[];
+  driftApps: string[];
+  inProgressSeconds: number;
+  blockTargetSeconds: number;
+  todayBlocks: number;
+  dailyGoalBlocks: number;
+  streakDays: number;
+  restCrescents: number;
+  driftWhisperEnabled: boolean;
+  whisperSnoozedUntilMs: number | null;
+  anchorTask: string;
+  anchorApps: string[];
+  parkedImpulses: ParkedImpulse[];
 };
+
+export type BreakReturnAnchor = {
+  label: string | null;
+  parkedCount: number;
+};
+
+export type DriftWhisperPayload = {
+  targetLabel: string;
+  minutesLeft: number;
+};
+
+export type FocusBlockSegment = "done" | "steady" | "holding" | "empty";
+
+declare global {
+  interface Window {
+    readonly __UNFOCUS_RETURN_ANCHOR__?: BreakReturnAnchor;
+    readonly __UNFOCUS_DRIFT_WHISPER__?: DriftWhisperPayload;
+  }
+}
+
+const MIN_GOAL_BLOCKS = 1;
+const MAX_GOAL_BLOCKS = 8;
+const DEFAULT_BLOCK_TARGET_SECONDS = 1_200;
+
+function sanitizePositiveInt(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function minuteUnit(minutes: number): string {
+  return minutes === 1 ? "minute" : "minutes";
+}
+
+function nonEmptyStrings(values: readonly string[]): string[] {
+  return values.map((value) => value.trim()).filter((value) => value.length > 0);
+}
+
+function driftAccentCopy(driftApps: readonly string[]): string {
+  const clean = nonEmptyStrings(driftApps);
+  if (clean.length === 1) return `wandered to ${clean[0]}`;
+  if (clean.length >= 2) return `wandered to ${clean[0]} & ${clean[1]}`;
+  return "rapid window switching";
+}
+
+/** Calm, emoji-free Newsreader-ready copy for the Focus Horizon header. */
+export function focusEditorialCopy(summary: FocusSwitchSummary): {
+  headline: string;
+  accentPart: string | null;
+  subtitle: string;
+} {
+  const inProgress = sanitizePositiveInt(summary.inProgressSeconds);
+  const elapsedMinutes = Math.floor(inProgress / 60);
+  const targetSeconds =
+    Number.isFinite(summary.blockTargetSeconds) && summary.blockTargetSeconds > 0
+      ? summary.blockTargetSeconds
+      : DEFAULT_BLOCK_TARGET_SECONDS;
+  const remainingMinutes = Math.max(1, Math.ceil(Math.max(0, targetSeconds - inProgress) / 60));
+  const todayBlocks = sanitizePositiveInt(summary.todayBlocks);
+  const goalBlocks = sanitizePositiveInt(summary.dailyGoalBlocks);
+  const nextBlock = todayBlocks + 1;
+  const anchorApps = nonEmptyStrings(summary.anchorApps);
+  const anchorTask = summary.anchorTask.trim();
+  const currentApp = summary.currentApp?.trim() || null;
+
+  if (goalBlocks > 0 && todayBlocks >= goalBlocks) {
+    const subtitle =
+      summary.focusState === "steady" && inProgress > 0
+        ? `${todayBlocks} of ${goalBlocks} blocks banked · ${remainingMinutes} steady ${minuteUnit(remainingMinutes)} toward an extra block.`
+        : todayBlocks > goalBlocks
+          ? `${todayBlocks} blocks banked today — past your ${goalBlocks}-block goal.`
+          : `${todayBlocks} of ${goalBlocks} blocks banked today. Keep flowing or rest whenever you are ready.`;
+    return { headline: "Daily focus goal complete", accentPart: null, subtitle };
+  }
+
+  if (summary.focusState === "drifting") {
+    const targetPhrase =
+      anchorApps.length > 0
+        ? ` in ${anchorApps[0]}`
+        : anchorTask.length > 0
+          ? ` on ${anchorTask}`
+          : "";
+    return {
+      headline: elapsedMinutes > 0 ? `Holding at ${elapsedMinutes}m —` : "Holding here —",
+      accentPart: driftAccentCopy(summary.driftApps),
+      subtitle: `Your progress is safe. ${remainingMinutes} steady ${minuteUnit(remainingMinutes)}${targetPhrase} banks block ${nextBlock}.`
+    };
+  }
+
+  if (summary.focusState === "steady") {
+    const activeApp = currentApp ?? anchorApps[0] ?? null;
+    const pinnedTarget =
+      anchorApps.length === 1
+        ? anchorApps[0]
+        : anchorApps.length > 1
+          ? "your pinned apps"
+          : null;
+    const subtitle = pinnedTarget
+      ? `${remainingMinutes} steady ${minuteUnit(remainingMinutes)} in ${pinnedTarget} banks block ${nextBlock}.`
+      : anchorTask.length > 0
+        ? `${remainingMinutes} steady ${minuteUnit(remainingMinutes)} on ${anchorTask} banks block ${nextBlock}.`
+        : `${remainingMinutes} steady ${minuteUnit(remainingMinutes)} banks block ${nextBlock}. Pin an app below to catch drift sooner.`;
+    return {
+      headline: activeApp ? `Steady in ${activeApp}` : "Steady focus",
+      accentPart: null,
+      subtitle
+    };
+  }
+
+  if (summary.focusState === "held") {
+    if (!summary.probeAvailable && inProgress <= 0) {
+      return {
+        headline: "Focus tracking unavailable",
+        accentPart: null,
+        subtitle:
+          "Window probe is unavailable right now. You can still park impulses and track breaks."
+      };
+    }
+    if (elapsedMinutes > 0) {
+      return {
+        headline: `Holding at ${elapsedMinutes}m`,
+        accentPart: null,
+        subtitle: summary.probeAvailable
+          ? `Your progress is safe. ${remainingMinutes} ${minuteUnit(remainingMinutes)} left for block ${nextBlock}.`
+          : "Probe is unavailable right now; your progress is safe."
+      };
+    }
+    return {
+      headline: "Holding steady",
+      accentPart: null,
+      subtitle: "Your progress pauses cleanly while you rest or check Unfocus."
+    };
+  }
+
+  const idleSubtitle = !summary.probeAvailable
+    ? "Focus probe is unavailable right now. The break timer is unaffected."
+    : anchorApps.length > 0
+      ? `Switch to ${anchorApps[0]} to begin block ${nextBlock}.`
+      : anchorTask.length > 0
+        ? `Start ${anchorTask} to begin block ${nextBlock}.`
+        : `Switch to any workspace to begin block ${nextBlock}.`;
+
+  return { headline: "Ready when you start", accentPart: null, subtitle: idleSubtitle };
+}
+
+/** Build the 1..=8 Focus Horizon block segments and clamped fill percentages. */
+export function focusBlockSegments(
+  summary: Pick<
+    FocusSwitchSummary,
+    "todayBlocks" | "dailyGoalBlocks" | "inProgressSeconds" | "blockTargetSeconds" | "focusState"
+  >
+): Array<{ state: FocusBlockSegment; fillPercent: number }> {
+  const goal = Math.max(
+    MIN_GOAL_BLOCKS,
+    Math.min(
+      MAX_GOAL_BLOCKS,
+      Number.isFinite(summary.dailyGoalBlocks) ? Math.floor(summary.dailyGoalBlocks) : 4
+    )
+  );
+  const doneCount = Math.min(goal, sanitizePositiveInt(summary.todayBlocks));
+  const targetSeconds =
+    Number.isFinite(summary.blockTargetSeconds) && summary.blockTargetSeconds > 0
+      ? summary.blockTargetSeconds
+      : DEFAULT_BLOCK_TARGET_SECONDS;
+  const inProgress =
+    Number.isFinite(summary.inProgressSeconds) && summary.inProgressSeconds > 0
+      ? summary.inProgressSeconds
+      : 0;
+  const fillPercent = Math.round(Math.max(0, Math.min(100, (inProgress / targetSeconds) * 100)));
+
+  return Array.from({ length: goal }, (_, index) => {
+    if (index < doneCount) return { state: "done", fillPercent: 100 };
+    if (index > doneCount) return { state: "empty", fillPercent: 0 };
+    if (summary.focusState === "steady") return { state: "steady", fillPercent };
+    if (summary.focusState === "drifting" || summary.focusState === "held" || inProgress > 0) {
+      return { state: "holding", fillPercent };
+    }
+    return { state: "empty", fillPercent: 0 };
+  });
+}
+
+/** Preserve unsaved typing when a background poll updates committed server values. */
+export function syncInputDraft(
+  currentDraft: string,
+  incomingCommitted: string,
+  isFocused: boolean
+): string {
+  return isFocused ? currentDraft : incomingCommitted;
+}
+
+/** Calm break-return reminder line for the final seconds of a break overlay. */
+export function formatBreakReturnLine(anchor: BreakReturnAnchor | null): string | null {
+  if (!anchor) return null;
+  const cleanLabel = typeof anchor.label === "string" ? anchor.label.trim() : "";
+  const parkedCount = sanitizePositiveInt(anchor.parkedCount);
+  if (!cleanLabel && parkedCount === 0) return null;
+
+  const parts: string[] = [];
+  if (cleanLabel) parts.push(`Returning to · ${cleanLabel}`);
+  if (parkedCount > 0) {
+    parts.push(`${parkedCount} parked ${parkedCount === 1 ? "thought" : "thoughts"} waiting in Unfocus`);
+  }
+  return parts.join(" · ");
+}
+
+function resolveWindowObject(win?: unknown): Record<string, unknown> | null {
+  const candidate = win !== undefined ? win : typeof window !== "undefined" ? window : undefined;
+  return candidate !== null && typeof candidate === "object"
+    ? (candidate as Record<string, unknown>)
+    : null;
+}
+
+/** Read and validate the native break-return anchor injected into overlay windows. */
+export function readWindowBreakReturnAnchor(win?: unknown): BreakReturnAnchor | null {
+  const target = resolveWindowObject(win);
+  const raw = target?.__UNFOCUS_RETURN_ANCHOR__;
+  if (!raw || typeof raw !== "object") return null;
+
+  const payload = raw as Record<string, unknown>;
+  if (payload.label !== null && payload.label !== undefined && typeof payload.label !== "string") {
+    return null;
+  }
+  const cleanLabel = typeof payload.label === "string" ? payload.label.trim() || null : null;
+  const parkedCount =
+    typeof payload.parkedCount === "number" ? sanitizePositiveInt(payload.parkedCount) : 0;
+
+  if (cleanLabel === null && parkedCount === 0) return null;
+  return { label: cleanLabel, parkedCount };
+}
+
+/** Read and validate the native drift-whisper payload injected into cue-drift windows. */
+export function readWindowDriftWhisper(win?: unknown): DriftWhisperPayload | null {
+  const target = resolveWindowObject(win);
+  const raw = target?.__UNFOCUS_DRIFT_WHISPER__;
+  if (!raw || typeof raw !== "object") return null;
+
+  const payload = raw as Record<string, unknown>;
+  if (typeof payload.targetLabel !== "string") return null;
+  const targetLabel = payload.targetLabel.trim();
+  if (!targetLabel) return null;
+  if (
+    typeof payload.minutesLeft !== "number" ||
+    !Number.isFinite(payload.minutesLeft) ||
+    payload.minutesLeft < 0
+  ) {
+    return null;
+  }
+
+  return { targetLabel, minutesLeft: Math.floor(payload.minutesLeft) };
+}
 
 /** Format a calm count string for focus switches. */
 export function formatFocusSwitchCount(count: number): string {
-  const safe = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  const safe = sanitizePositiveInt(count);
   return safe === 1 ? "1 switch" : `${safe} switches`;
 }
 
@@ -116,10 +396,7 @@ export function focusSwitchCaption(summary: FocusSwitchSummary): string {
 
 /** Quiet seven-day context line. */
 export function weekFocusSwitchCaption(summary: FocusSwitchSummary): string {
-  const total =
-    Number.isFinite(summary.lastWeekSwitches) && summary.lastWeekSwitches > 0
-      ? Math.floor(summary.lastWeekSwitches)
-      : 0;
+  const total = sanitizePositiveInt(summary.lastWeekSwitches);
   if (total === 0) return "";
   return total === 1
     ? "1 switch in the last seven days."

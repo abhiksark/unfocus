@@ -1,15 +1,27 @@
 import { describe, expect, test } from "bun:test";
 import {
   describeSwitchRhythm,
+  focusBlockSegments,
+  focusEditorialCopy,
   focusSwitchCaption,
   focusSwitchRefreshCaption,
   focusSwitchRhythmOpacity,
   focusSwitchStemHeight,
   formatAverageSwitchCadence,
+  formatBreakReturnLine,
   formatFocusSwitchCount,
   formatFocusSwitchRate,
+  readWindowBreakReturnAnchor,
+  readWindowDriftWhisper,
+  syncInputDraft,
   weekFocusSwitchCaption,
-  type FocusSwitchSummary
+  type BreakReturnAnchor,
+  type DriftWhisperPayload,
+  type FocusBlockSegment,
+  type FocusLiveState,
+  type FocusPreferencesInput,
+  type FocusSwitchSummary,
+  type ParkedImpulse
 } from "./focus-switches";
 import {
   refreshFailed,
@@ -25,6 +37,21 @@ function summary(overrides: Partial<FocusSwitchSummary> = {}): FocusSwitchSummar
     lastDaySwitches: 0,
     lastWeekSwitches: 0,
     probeAvailable: true,
+    focusState: "idle",
+    currentApp: null,
+    recentApps: [],
+    driftApps: [],
+    inProgressSeconds: 0,
+    blockTargetSeconds: 1_200,
+    todayBlocks: 0,
+    dailyGoalBlocks: 4,
+    streakDays: 0,
+    restCrescents: 1,
+    driftWhisperEnabled: true,
+    whisperSnoozedUntilMs: null,
+    anchorTask: "",
+    anchorApps: [],
+    parkedImpulses: [],
     ...overrides
   };
 }
@@ -123,5 +150,237 @@ describe("focus-switches", () => {
         { startMs: base + 2 * halfHour, endMs: base + 3 * halfHour, active: 0.9, focusSwitches: 5 }
       ])
     ).toBeNull();
+  });
+
+  test("produces calm, emoji-free editorial copy across steady, drifting, held, idle, and goal-met states", () => {
+    const steadyPinned = focusEditorialCopy(
+      summary({
+        focusState: "steady",
+        currentApp: "VS Code",
+        anchorApps: ["VS Code"],
+        inProgressSeconds: 14 * 60,
+        blockTargetSeconds: 20 * 60,
+        todayBlocks: 2,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(steadyPinned.headline).toBe("Steady in VS Code");
+    expect(steadyPinned.accentPart).toBeNull();
+    expect(steadyPinned.subtitle).toContain("6");
+    expect(steadyPinned.subtitle).toContain("VS Code");
+
+    const steadyUnpinned = focusEditorialCopy(
+      summary({
+        focusState: "steady",
+        currentApp: null,
+        anchorApps: [],
+        inProgressSeconds: 5 * 60,
+        blockTargetSeconds: 20 * 60,
+        todayBlocks: 0,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(steadyUnpinned.headline).toBe("Steady focus");
+    expect(steadyUnpinned.accentPart).toBeNull();
+    expect(steadyUnpinned.subtitle).toContain("15");
+
+    const driftingSingle = focusEditorialCopy(
+      summary({
+        focusState: "drifting",
+        driftApps: ["Slack"],
+        anchorApps: ["VS Code"],
+        inProgressSeconds: 14 * 60,
+        blockTargetSeconds: 20 * 60,
+        todayBlocks: 2,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(driftingSingle.headline).toBe("Holding at 14m —");
+    expect(driftingSingle.accentPart).toBe("wandered to Slack");
+    expect(driftingSingle.subtitle).toContain("Your progress is safe");
+    expect(driftingSingle.subtitle).toContain("VS Code");
+
+    const driftingPair = focusEditorialCopy(
+      summary({
+        focusState: "drifting",
+        driftApps: ["Slack", "Safari"],
+        inProgressSeconds: 14 * 60,
+        blockTargetSeconds: 20 * 60,
+        todayBlocks: 2,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(driftingPair.accentPart).toBe("wandered to Slack & Safari");
+
+    const driftingUnattributed = focusEditorialCopy(
+      summary({
+        focusState: "drifting",
+        driftApps: [],
+        inProgressSeconds: 14 * 60,
+        blockTargetSeconds: 20 * 60,
+        todayBlocks: 2,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(driftingUnattributed.accentPart).toBe("rapid window switching");
+
+    const held = focusEditorialCopy(
+      summary({
+        focusState: "held",
+        inProgressSeconds: 14 * 60,
+        blockTargetSeconds: 20 * 60,
+        todayBlocks: 2,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(held.headline).toBe("Holding at 14m");
+    expect(held.accentPart).toBeNull();
+    expect(held.subtitle).toContain("safe");
+
+    const idle = focusEditorialCopy(
+      summary({
+        focusState: "idle",
+        anchorApps: ["VS Code"]
+      })
+    );
+    expect(idle.headline).toBe("Ready when you start");
+    expect(idle.accentPart).toBeNull();
+
+    const goalMet = focusEditorialCopy(
+      summary({
+        focusState: "idle",
+        todayBlocks: 4,
+        dailyGoalBlocks: 4
+      })
+    );
+    expect(goalMet.headline).toBe("Daily focus goal complete");
+    expect(goalMet.accentPart).toBeNull();
+
+    for (const copy of [steadyPinned, steadyUnpinned, driftingSingle, held, idle, goalMet]) {
+      const combined = `${copy.headline} ${copy.accentPart ?? ""} ${copy.subtitle}`;
+      expect(combined).not.toMatch(/[🛡⏸●◆]/u);
+    }
+  });
+
+  test("builds exact done, steady/holding, and empty horizon segments for 1..=8 goal blocks", () => {
+    expect(
+      focusBlockSegments({
+        todayBlocks: 2,
+        dailyGoalBlocks: 4,
+        inProgressSeconds: 600,
+        blockTargetSeconds: 1_200,
+        focusState: "steady"
+      })
+    ).toEqual([
+      { state: "done", fillPercent: 100 },
+      { state: "done", fillPercent: 100 },
+      { state: "steady", fillPercent: 50 },
+      { state: "empty", fillPercent: 0 }
+    ]);
+
+    expect(
+      focusBlockSegments({
+        todayBlocks: 1,
+        dailyGoalBlocks: 3,
+        inProgressSeconds: 1_500,
+        blockTargetSeconds: 1_200,
+        focusState: "drifting"
+      })
+    ).toEqual([
+      { state: "done", fillPercent: 100 },
+      { state: "holding", fillPercent: 100 },
+      { state: "empty", fillPercent: 0 }
+    ]);
+
+    expect(
+      focusBlockSegments({
+        todayBlocks: 0,
+        dailyGoalBlocks: 1,
+        inProgressSeconds: -10,
+        blockTargetSeconds: 1_200,
+        focusState: "held"
+      })
+    ).toEqual([{ state: "holding", fillPercent: 0 }]);
+
+    expect(
+      focusBlockSegments({
+        todayBlocks: 0,
+        dailyGoalBlocks: 8,
+        inProgressSeconds: 0,
+        blockTargetSeconds: 1_200,
+        focusState: "idle"
+      })
+    ).toHaveLength(8);
+
+    expect(
+      focusBlockSegments({
+        todayBlocks: 5,
+        dailyGoalBlocks: 4,
+        inProgressSeconds: 300,
+        blockTargetSeconds: 1_200,
+        focusState: "steady"
+      })
+    ).toEqual([
+      { state: "done", fillPercent: 100 },
+      { state: "done", fillPercent: 100 },
+      { state: "done", fillPercent: 100 },
+      { state: "done", fillPercent: 100 }
+    ]);
+  });
+
+  test("protects active input drafts from background poll clobbering", () => {
+    expect(syncInputDraft("Ship auth tok", "Old task", true)).toBe("Ship auth tok");
+    expect(syncInputDraft("", "Old task", true)).toBe("");
+    expect(syncInputDraft("Old", "Updated", false)).toBe("Updated");
+  });
+
+  test("formats break-return anchor lines cleanly and returns null when empty", () => {
+    expect(formatBreakReturnLine(null)).toBeNull();
+    expect(formatBreakReturnLine({ label: null, parkedCount: 0 })).toBeNull();
+    expect(formatBreakReturnLine({ label: "   ", parkedCount: 0 })).toBeNull();
+    expect(
+      formatBreakReturnLine({ label: "Ship auth token refresh · VS Code", parkedCount: 0 })
+    ).toBe("Returning to · Ship auth token refresh · VS Code");
+    expect(formatBreakReturnLine({ label: null, parkedCount: 1 })).toBe(
+      "1 parked thought waiting in Unfocus"
+    );
+    expect(formatBreakReturnLine({ label: "VS Code", parkedCount: 2 })).toBe(
+      "Returning to · VS Code · 2 parked thoughts waiting in Unfocus"
+    );
+  });
+
+  test("reads native window break-return anchor and drift whisper globals safely", () => {
+    expect(readWindowBreakReturnAnchor(undefined)).toBeNull();
+    expect(readWindowBreakReturnAnchor({})).toBeNull();
+    expect(readWindowBreakReturnAnchor({ __UNFOCUS_RETURN_ANCHOR__: { label: null, parkedCount: 0 } })).toBeNull();
+    expect(
+      readWindowBreakReturnAnchor({
+        __UNFOCUS_RETURN_ANCHOR__: { label: "Ship auth · VS Code", parkedCount: 2 }
+      })
+    ).toEqual({ label: "Ship auth · VS Code", parkedCount: 2 });
+
+    expect(readWindowDriftWhisper(undefined)).toBeNull();
+    expect(readWindowDriftWhisper({ __UNFOCUS_DRIFT_WHISPER__: { targetLabel: "", minutesLeft: 6 } })).toBeNull();
+    expect(
+      readWindowDriftWhisper({
+        __UNFOCUS_DRIFT_WHISPER__: { targetLabel: "VS Code", minutesLeft: 6 }
+      })
+    ).toEqual({ targetLabel: "VS Code", minutesLeft: 6 });
+
+    // Type-check exports used by Task 5 and overlay/cue views
+    const state: FocusLiveState = "steady";
+    const seg: FocusBlockSegment = "holding";
+    const impulse: ParkedImpulse = { id: 1, text: "Check logs", createdAtMs: 100 };
+    const prefs: FocusPreferencesInput = {
+      dailyGoalBlocks: 4,
+      driftWhisperEnabled: true,
+      anchorTask: "Write tests",
+      anchorApps: ["VS Code"],
+      tzOffsetMinutes: 0,
+      dayStartHour: 4
+    };
+    const anchor: BreakReturnAnchor = { label: "VS Code", parkedCount: 1 };
+    const whisper: DriftWhisperPayload = { targetLabel: "VS Code", minutesLeft: 6 };
+    expect([state, seg, impulse.id, prefs.dailyGoalBlocks, anchor.parkedCount, whisper.minutesLeft]).toHaveLength(6);
   });
 });
