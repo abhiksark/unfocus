@@ -952,6 +952,18 @@ impl PreBreakCueController {
         Ok(cancelled)
     }
 
+    fn reserve_drift_whisper<LiveOverlayOccupied>(
+        &self,
+        run_id: u64,
+        overlay_occupied: bool,
+        live_overlay_occupied: LiveOverlayOccupied,
+    ) -> Result<Arc<AtomicBool>, CueStartError>
+    where
+        LiveOverlayOccupied: FnOnce() -> bool,
+    {
+        self.reserve_preview_at_boundary(run_id, || overlay_occupied || live_overlay_occupied())
+    }
+
     fn activate_preview(&self, run_id: u64, label: String) -> bool {
         let mut state = self.state();
         if state.lifecycle.occupancy != CueOccupancy::Preview(run_id) {
@@ -1044,7 +1056,10 @@ impl PreBreakCueController {
             return;
         };
         let run_id = next_cue_run_id();
-        let Ok(cancelled) = self.reserve_preview_at_boundary(run_id, || overlay_occupied) else {
+        let Ok(cancelled) = self.reserve_drift_whisper(run_id, overlay_occupied, || {
+            app.try_state::<OverlayController>()
+                .is_some_and(|overlay| overlay.has_active_run())
+        }) else {
             return;
         };
         self.close_retiring(app);
@@ -2242,6 +2257,28 @@ mod tests {
             controller.reserve_preview_at_boundary(8, || overlay_starting.load(Ordering::Acquire));
 
         assert!(matches!(result, Err(CueStartError::Overlay)));
+    }
+
+    #[test]
+    fn drift_whisper_reservation_rechecks_live_overlay_after_stale_snapshot() {
+        let controller = PreBreakCueController::default();
+        let live_overlay_active = AtomicBool::new(false);
+        let sampled_overlay_occupied = live_overlay_active.load(Ordering::Acquire);
+        assert!(!sampled_overlay_occupied);
+        live_overlay_active.store(true, Ordering::Release);
+
+        let result = controller.reserve_drift_whisper(14, sampled_overlay_occupied, || {
+            live_overlay_active.load(Ordering::Acquire)
+        });
+
+        assert!(matches!(result, Err(CueStartError::Overlay)));
+        assert!(matches!(
+            controller.reserve_drift_whisper(15, true, || false),
+            Err(CueStartError::Overlay)
+        ));
+        assert!(controller
+            .reserve_drift_whisper(16, false, || false)
+            .is_ok());
     }
 
     #[test]
