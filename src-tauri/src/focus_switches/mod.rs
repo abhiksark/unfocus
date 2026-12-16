@@ -226,6 +226,10 @@ impl FocusSwitchHandle {
         if self.is_available() {
             return StorageLoadHealth::available();
         }
+        self.retry_load_locked(now_ms)
+    }
+
+    fn retry_load_locked(&self, now_ms: u64) -> StorageLoadHealth {
         match load_runtime(&self.path, now_ms) {
             Ok(runtime) => {
                 if let Ok(mut storage) = self.inner.lock() {
@@ -270,7 +274,7 @@ impl FocusSwitchHandle {
         }
 
         let Some(runtime) = reset_invalid_storage(&self.path, now_ms)? else {
-            return Ok(self.retry_load(now_ms));
+            return Ok(self.retry_load_locked(now_ms));
         };
         if let Ok(mut storage) = self.inner.lock() {
             *storage = FocusSwitchStorageState::Available(Box::new(runtime));

@@ -43,8 +43,8 @@ pub(crate) const MAX_RECENT_APPS: usize = 6;
 pub(crate) const MAX_DRIFT_APPS: usize = 2;
 pub(crate) const MAX_PARKED_IMPULSES: usize = 20;
 pub(crate) const MAX_IMPULSE_CHARS: usize = 140;
-pub(crate) const MAX_ANCHOR_TASK_CHARS: usize = 140;
-pub(crate) const MAX_ANCHOR_APPS: usize = 12;
+pub(crate) const MAX_ANCHOR_TASK_CHARS: usize = 80;
+pub(crate) const MAX_ANCHOR_APPS: usize = 4;
 pub(crate) const MIN_TZ_OFFSET_MINUTES: i32 = -720;
 pub(crate) const MAX_TZ_OFFSET_MINUTES: i32 = 840;
 pub(crate) const WRITE_THROTTLE_MS: u64 = 30 * MILLIS_PER_SECOND;
@@ -350,16 +350,23 @@ impl FocusEngine {
             return 0;
         };
         if now_ms < prev_ms {
-            self.last_target = None;
+            self.reset_discontinuity_state();
             return 0;
         }
         self.rollover_day_forward(today);
         let gap = now_ms - prev_ms;
         if gap > MAX_CONTINUITY_GAP_MS {
-            self.last_target = None;
+            self.reset_discontinuity_state();
             return 0;
         }
         gap
+    }
+
+    fn reset_discontinuity_state(&mut self) {
+        self.last_target = None;
+        self.continuous_drift_ms = 0;
+        self.off_anchor_dwell_ms = 0;
+        self.recent_off_anchor_apps.clear();
     }
 
     fn rollover_day_forward(&mut self, today: i64) {
@@ -668,6 +675,7 @@ impl FocusEngine {
             }
         }
         let today = self.today_index(now_ms);
+        self.rollover_day_forward(today);
         self.active_day_index = Some(today);
         let today_blocks = self.daily_blocks.get(&today).copied().unwrap_or(0);
         if today_blocks >= self.preferences.daily_goal_blocks {
@@ -719,7 +727,6 @@ impl FocusEngine {
         }
     }
 
-    #[allow(dead_code)] // Wired into BreakOverlay initialization_script in Task 3.
     pub(super) fn return_anchor_payload(&self) -> Option<BreakReturnAnchor> {
         let apps_label = if self.preferences.anchor_apps.is_empty() {
             None
@@ -1061,32 +1068,51 @@ mod tests {
         let drift_before = engine.continuous_drift_ms;
         assert_eq!(drift_before, 178_000);
 
-        // Backward wall-clock step (-30s) adds 0 to both counters and emits no whisper.
+        // Backward wall-clock step (-30s) resets drift counters, adds 0 to block progress, and emits no whisper.
         let out_back = tick(&mut engine, t - 30_000, &slack, true);
         assert!(out_back.trigger.is_none());
         assert_eq!(engine.in_progress_block_ms, 10 * 60_000);
-        assert_eq!(engine.continuous_drift_ms, drift_before);
+        assert_eq!(engine.continuous_drift_ms, 0);
+        assert_eq!(engine.off_anchor_dwell_ms, 0);
 
-        // Forward +10m suspend jump while drifting adds 0 to both counters and emits no whisper.
-        let t_wake = t + 10 * 60_000;
+        // Rebuild drift up to 178s (just short of 3m whisper), then suspend for +10m.
+        let mut t_pre_sleep = t - 30_000 + 20_000;
+        tick(&mut engine, t_pre_sleep, &slack, true);
+        let target_pre_sleep = t_pre_sleep + 158_000;
+        while t_pre_sleep < target_pre_sleep {
+            t_pre_sleep += 2_000;
+            assert!(tick(&mut engine, t_pre_sleep, &slack, true)
+                .trigger
+                .is_none());
+        }
+        assert_eq!(engine.continuous_drift_ms, 178_000);
+
+        // Forward +10m suspend jump clears drift counters, preserves block progress, and emits no whisper.
+        let t_wake = t_pre_sleep + 10 * 60_000;
         let out_jump = tick(&mut engine, t_wake, &slack, true);
         assert!(out_jump.trigger.is_none());
         assert_eq!(engine.in_progress_block_ms, 10 * 60_000);
-        assert_eq!(engine.continuous_drift_ms, drift_before);
+        assert_eq!(engine.continuous_drift_ms, 0);
+        assert_eq!(engine.off_anchor_dwell_ms, 0);
 
-        // Waking onto anchor app resumes Steady and advances from the preserved 10m baseline.
-        let out_anchor = tick(&mut engine, t_wake + 2_000, &vscode, true);
+        // Second post-wake tick (2s later on Slack) must not trigger an immediate Drift Whisper.
+        let out_post_wake = tick(&mut engine, t_wake + 2_000, &slack, true);
+        assert!(out_post_wake.trigger.is_none());
+        assert_eq!(engine.continuous_drift_ms, 0);
+
+        // Waking onto anchor app resumes Steady and advances from the preserved baseline.
+        let out_anchor = tick(&mut engine, t_wake + 4_000, &vscode, true);
         assert!(out_anchor.trigger.is_none());
         assert_eq!(
-            engine.summary(t_wake + 2_000).focus_state,
+            engine.summary(t_wake + 4_000).focus_state,
             FocusLiveState::Steady
         );
-        assert_eq!(engine.in_progress_block_ms, 10 * 60_000 + 2_000);
+        assert_eq!(engine.in_progress_block_ms, 10 * 60_000 + 4_000);
 
         // A second +10m jump directly onto anchor app adds 0 to in_progress_block_ms.
-        let t_jump2 = t_wake + 2_000 + 10 * 60_000;
+        let t_jump2 = t_wake + 4_000 + 10 * 60_000;
         assert!(tick(&mut engine, t_jump2, &vscode, true).trigger.is_none());
-        assert_eq!(engine.in_progress_block_ms, 10 * 60_000 + 2_000);
+        assert_eq!(engine.in_progress_block_ms, 10 * 60_000 + 4_000);
     }
 
     #[test]
@@ -1434,5 +1460,61 @@ mod tests {
         let day14_done = advance_steady(&mut engine, day14, 20 * 60_000, 30_000, &vscode);
         assert_eq!(engine.summary(day14_done).streak_days, 1);
         assert_eq!(engine.summary(day14_done).rest_crescents, 2);
+    }
+
+    #[test]
+    fn anchor_task_caps_at_80_scalar_chars_and_anchor_apps_caps_at_4_unique() {
+        let mut engine = FocusEngine::default();
+        let t0 = 10 * DAY_MS;
+
+        let long_task = format!("  {}  ", "é".repeat(120));
+        engine.save_preferences(
+            FocusPreferencesInput {
+                daily_goal_blocks: 4,
+                drift_whisper_enabled: true,
+                anchor_task: long_task,
+                anchor_apps: vec![
+                    "VS Code".into(),
+                    "vs code".into(),
+                    "Terminal".into(),
+                    "Arc".into(),
+                    "Figma".into(),
+                    "Notes".into(),
+                    "Slack".into(),
+                ],
+                tz_offset_minutes: 0,
+                day_start_hour: 0,
+            },
+            t0,
+        );
+
+        let summary = engine.summary(t0);
+        assert_eq!(summary.anchor_task.chars().count(), 80);
+        assert_eq!(summary.anchor_task, "é".repeat(80));
+        assert_eq!(
+            summary.anchor_apps,
+            vec!["VS Code", "Terminal", "Arc", "Figma"]
+        );
+    }
+
+    #[test]
+    fn save_preferences_on_next_day_before_observe_rolls_over_in_progress_block() {
+        let mut engine = FocusEngine::default();
+        let day10 = 10 * DAY_MS;
+        let vscode = app_target(1, "VS Code");
+        tick(&mut engine, day10, &vscode, false);
+        let day10_after = advance_steady(&mut engine, day10, 10 * 60_000, 30_000, &vscode);
+        assert_eq!(engine.summary(day10_after).in_progress_seconds, 10 * 60);
+
+        // Simulate restart on day 11 where save_preferences runs before the first observe() tick.
+        let day11 = 11 * DAY_MS + 60_000;
+        engine.save_preferences(prefs_with_apps(vec!["VS Code"], 4), day11);
+        assert_eq!(engine.in_progress_block_ms, 0);
+        assert_eq!(engine.summary(day11).in_progress_seconds, 0);
+
+        // Subsequent first tick on day 11 starts from 0s, not yesterday's 10m.
+        tick(&mut engine, day11 + 1_000, &vscode, false);
+        tick(&mut engine, day11 + 3_000, &vscode, false);
+        assert_eq!(engine.summary(day11 + 3_000).in_progress_seconds, 2);
     }
 }

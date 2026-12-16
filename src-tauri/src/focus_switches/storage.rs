@@ -725,4 +725,93 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn start_new_recovers_without_deadlock_when_invalid_file_was_externally_repaired() {
+        let dir = temp_config_dir("external-repair");
+        let file_path = dir.join(STORAGE_FILE_NAME);
+        let t0 = 10 * DAY_MS;
+
+        fs::write(&file_path, b"{corrupt json").expect("write corrupt");
+        let handle = FocusSwitchHandle::initialize_at(&dir, t0);
+        assert_eq!(
+            handle.diagnostics().category,
+            Some(StorageFailureCategory::Invalid)
+        );
+
+        // Externally replace the corrupt file with valid v1/v2 JSON before start_new runs.
+        let repaired = serde_json::json!({
+            "version": 1,
+            "buckets": [{ "startMs": FocusEngine::bucket_start(t0), "count": 5 }]
+        });
+        fs::write(&file_path, serde_json::to_vec(&repaired).expect("repaired")).expect("write");
+
+        let health = handle
+            .start_new(t0 + 1_000)
+            .expect("start_new loads repaired file without deadlocking");
+        assert_eq!(health, StorageLoadHealth::available());
+        assert_eq!(
+            handle
+                .snapshot(t0 + 1_000)
+                .data
+                .expect("repaired")
+                .last_day_switches,
+            5
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_in_progress_block_rolls_over_when_save_preferences_runs_next_day() {
+        let dir = temp_config_dir("rollover-save-prefs");
+        let day10 = 10 * DAY_MS;
+
+        {
+            let handle = FocusSwitchHandle::initialize_at(&dir, day10);
+            let vscode = FocusTarget {
+                id: 1,
+                is_unfocus: false,
+                app_name: Some("VS Code".to_owned()),
+            };
+            for step in 0..=20_u64 {
+                handle.observe(FocusObserveInput {
+                    now_ms: day10 + step * 30_000,
+                    focus: Some(Some(&vscode)),
+                    idle_seconds: Some(0),
+                    work_minutes: 20,
+                    overlay_active: false,
+                    whisper_allowed: false,
+                });
+            }
+            assert_eq!(
+                handle
+                    .snapshot(day10 + 600_000)
+                    .data
+                    .expect("day10")
+                    .in_progress_seconds,
+                10 * 60
+            );
+        }
+
+        // Reload on day 11 and call save_preferences before any observe() tick.
+        let day11 = 11 * DAY_MS + 60_000;
+        let reloaded = FocusSwitchHandle::initialize_at(&dir, day11);
+        let summary = reloaded
+            .save_preferences(
+                FocusPreferencesInput {
+                    daily_goal_blocks: 4,
+                    drift_whisper_enabled: true,
+                    anchor_task: "Fresh day".to_owned(),
+                    anchor_apps: vec!["VS Code".to_owned()],
+                    tz_offset_minutes: 0,
+                    day_start_hour: 0,
+                },
+                day11,
+            )
+            .expect("save preferences");
+        assert_eq!(summary.in_progress_seconds, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
