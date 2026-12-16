@@ -2,9 +2,15 @@
 
 <script lang="ts">
   import {
+    applyOptimisticFocusPreferencePatch,
+    createOptimisticFocusPreferencesState,
     focusBlockSegments,
     focusEditorialCopy,
+    resolveEffectiveFocusSummary,
+    resolveImpulseDraftAfterSubmit,
+    settleOptimisticFocusPreferenceSave,
     syncInputDraft,
+    type FocusPreferencePatch,
     type FocusPreferencesInput,
     type FocusSwitchSummary
   } from "$lib/focus-switches";
@@ -45,15 +51,19 @@
 
   let taskDraft = $state("");
   let taskInputFocused = $state(false);
-  let pendingTaskCommit = $state<string | null>(null);
+  let optimisticPreferences = $state(createOptimisticFocusPreferencesState());
   let impulseDraft = $state("");
-  let impulseInputFocused = $state(false);
   let parkedExpanded = $state(false);
   let nowMs = $state(Date.now());
 
-  const summary = $derived(
+  const committedSummary = $derived(
     focusSwitchRefresh.status === "fresh" || focusSwitchRefresh.status === "stale"
       ? focusSwitchRefresh.data
+      : null
+  );
+  const summary = $derived(
+    committedSummary
+      ? resolveEffectiveFocusSummary(committedSummary, optimisticPreferences)
       : null
   );
   const storageUnavailable = $derived(
@@ -83,18 +93,7 @@
 
   $effect(() => {
     const committed = summary?.anchorTask ?? "";
-    if (pendingTaskCommit !== null) {
-      if (committed === pendingTaskCommit) {
-        pendingTaskCommit = null;
-      }
-      return;
-    }
     taskDraft = syncInputDraft(taskDraft, committed, taskInputFocused);
-  });
-
-  $effect(() => {
-    summary;
-    impulseDraft = syncInputDraft(impulseDraft, "", impulseInputFocused);
   });
 
   $effect(() => {
@@ -125,43 +124,34 @@
     return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
 
-  async function savePreferences(
-    overrides: Partial<
-      Pick<
-        FocusPreferencesInput,
-        "dailyGoalBlocks" | "driftWhisperEnabled" | "anchorTask" | "anchorApps"
-      >
-    >
-  ): Promise<void> {
-    if (!summary) return;
-    const nextGoal = Math.max(
-      1,
-      Math.min(8, Math.floor(overrides.dailyGoalBlocks ?? summary.dailyGoalBlocks))
+  async function savePreferences(overrides: FocusPreferencePatch): Promise<void> {
+    if (!committedSummary) return;
+    const { nextState, preferences } = applyOptimisticFocusPreferencePatch(
+      optimisticPreferences,
+      committedSummary,
+      overrides,
+      {
+        tzOffsetMinutes: currentTzOffsetMinutes(),
+        dayStartHour
+      }
     );
-    await onSavePreferences({
-      dailyGoalBlocks: nextGoal,
-      driftWhisperEnabled: overrides.driftWhisperEnabled ?? summary.driftWhisperEnabled,
-      anchorTask: overrides.anchorTask ?? summary.anchorTask,
-      anchorApps: overrides.anchorApps ?? summary.anchorApps,
-      tzOffsetMinutes: currentTzOffsetMinutes(),
-      dayStartHour
-    });
+    optimisticPreferences = nextState;
+    try {
+      await onSavePreferences(preferences);
+    } finally {
+      optimisticPreferences = settleOptimisticFocusPreferenceSave(optimisticPreferences);
+    }
   }
 
   async function commitTaskDraft(raw: string): Promise<void> {
-    if (!summary) return;
+    if (!committedSummary || !summary) return;
     const nextTask = raw.trim();
-    if (nextTask === summary.anchorTask.trim() || nextTask === pendingTaskCommit) {
+    if (nextTask === summary.anchorTask.trim()) {
       taskDraft = summary.anchorTask;
       return;
     }
-    pendingTaskCommit = nextTask;
     taskDraft = nextTask;
-    try {
-      await savePreferences({ anchorTask: nextTask });
-    } finally {
-      pendingTaskCommit = null;
-    }
+    await savePreferences({ anchorTask: nextTask });
   }
 
   function handleTaskKeydown(event: KeyboardEvent): void {
@@ -198,7 +188,8 @@
     const text = impulseDraft.trim();
     if (!text) return;
     impulseDraft = "";
-    await onAddImpulse(text);
+    const ok = await onAddImpulse(text);
+    impulseDraft = resolveImpulseDraftAfterSubmit(impulseDraft, text, ok);
   }
 
   async function stepGoal(delta: -1 | 1): Promise<void> {
@@ -414,8 +405,6 @@
             autocomplete="off"
             placeholder="Park an impulse for your next break…"
             bind:value={impulseDraft}
-            onfocus={() => { impulseInputFocused = true; }}
-            onblur={() => { impulseInputFocused = false; }}
           />
           {#if summary.parkedImpulses.length > 0}
             <button

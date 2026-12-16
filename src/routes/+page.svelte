@@ -189,11 +189,13 @@
   let focusSwitchRecoveryError = $state<ReflectionRecoveryError>(null);
   let focusMutationError = $state<string | null>(null);
   let focusMutationInFlight = 0;
+  let focusMutationQueue: Promise<void> = Promise.resolve();
+  let focusPreferenceSavesInFlight = 0;
+  let latestPendingFocusPreferences: FocusPreferencesInput | null = null;
   let focusContextAutoSyncKey: string | null = null;
   let syncedFocusContextKey: string | null = null;
   const focusSwitchRefreshGeneration = createRefreshGenerationGuard();
   const focusSwitchRequests = createRequestSequence();
-  const focusMutationRequests = createRequestSequence();
 
   function errorMessage(value: unknown): string {
     return value instanceof Error ? value.message : String(value);
@@ -345,19 +347,27 @@
     focusMutationInFlight += 1;
     if (fallbackError !== null) focusMutationError = null;
     focusSwitchRefreshGeneration.invalidate();
-    try {
-      const result = await settleLatestRequest(focusMutationRequests, call);
-      focusSwitchRefreshGeneration.invalidate();
-      if (!result.latest) return true;
-      if (result.settled.status === "fulfilled") {
+    const run = focusMutationQueue.then(async () => {
+      try {
+        const summary = await call();
+        focusSwitchRefreshGeneration.invalidate();
         focusMutationError = null;
-        applyMutatedFocusSummary(result.settled.value);
+        applyMutatedFocusSummary(summary);
         return true;
+      } catch (reason) {
+        focusSwitchRefreshGeneration.invalidate();
+        if (fallbackError !== null) {
+          focusMutationError = `${fallbackError}: ${errorMessage(reason)}`;
+        }
+        return false;
       }
-      if (fallbackError !== null) {
-        focusMutationError = `${fallbackError}: ${errorMessage(result.settled.reason)}`;
-      }
-      return false;
+    });
+    focusMutationQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    try {
+      return await run;
     } finally {
       focusMutationInFlight = Math.max(0, focusMutationInFlight - 1);
       focusSwitchRefreshGeneration.invalidate();
@@ -368,15 +378,24 @@
     preferences: FocusPreferencesInput,
     fallbackError: string | null = "Could not save focus preferences"
   ): Promise<boolean> {
-    const ok = await runFocusMutation(
-      () => invoke<FocusSwitchSummary>("save_focus_preferences", { preferences }),
-      fallbackError
-    );
-    if (ok) {
-      syncedFocusContextKey = `${preferences.tzOffsetMinutes}:${preferences.dayStartHour}`;
-      focusContextAutoSyncKey = syncedFocusContextKey;
+    focusPreferenceSavesInFlight += 1;
+    latestPendingFocusPreferences = preferences;
+    try {
+      const ok = await runFocusMutation(
+        () => invoke<FocusSwitchSummary>("save_focus_preferences", { preferences }),
+        fallbackError
+      );
+      if (ok) {
+        syncedFocusContextKey = `${preferences.tzOffsetMinutes}:${preferences.dayStartHour}`;
+        focusContextAutoSyncKey = syncedFocusContextKey;
+      }
+      return ok;
+    } finally {
+      focusPreferenceSavesInFlight = Math.max(0, focusPreferenceSavesInFlight - 1);
+      if (focusPreferenceSavesInFlight === 0) {
+        latestPendingFocusPreferences = null;
+      }
     }
-    return ok;
   }
 
   function maybeAutoSyncFocusContext(
@@ -388,13 +407,14 @@
     const key = `${tzOffsetMinutes}:${targetDayStartHour}`;
     if (syncedFocusContextKey === key || focusContextAutoSyncKey === key) return;
     if (silent && focusMutationInFlight > 0) return;
+    const basePreferences = latestPendingFocusPreferences ?? summary;
     focusContextAutoSyncKey = key;
     void saveFocusPreferences(
       {
-        dailyGoalBlocks: summary.dailyGoalBlocks,
-        driftWhisperEnabled: summary.driftWhisperEnabled,
-        anchorTask: summary.anchorTask,
-        anchorApps: summary.anchorApps,
+        dailyGoalBlocks: basePreferences.dailyGoalBlocks,
+        driftWhisperEnabled: basePreferences.driftWhisperEnabled,
+        anchorTask: basePreferences.anchorTask,
+        anchorApps: basePreferences.anchorApps,
         tzOffsetMinutes,
         dayStartHour: targetDayStartHour
       },

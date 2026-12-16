@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyOptimisticFocusPreferencePatch,
+  createOptimisticFocusPreferencesState,
   describeSwitchRhythm,
   focusBlockSegments,
   focusEditorialCopy,
@@ -13,6 +15,9 @@ import {
   formatFocusSwitchRate,
   readWindowBreakReturnAnchor,
   readWindowDriftWhisper,
+  resolveEffectiveFocusSummary,
+  resolveImpulseDraftAfterSubmit,
+  settleOptimisticFocusPreferenceSave,
   syncInputDraft,
   weekFocusSwitchCaption,
   type BreakReturnAnchor,
@@ -382,5 +387,104 @@ describe("focus-switches", () => {
     const anchor: BreakReturnAnchor = { label: "VS Code", parkedCount: 1 };
     const whisper: DriftWhisperPayload = { targetLabel: "VS Code", minutesLeft: 6 };
     expect([state, seg, impulse.id, prefs.dailyGoalBlocks, anchor.parkedCount, whisper.minutesLeft]).toHaveLength(6);
+  });
+
+  test("layers concurrent preference edits optimistically until the latest save settles", () => {
+    const base = summary({
+      anchorTask: "",
+      anchorApps: [],
+      dailyGoalBlocks: 4,
+      driftWhisperEnabled: true
+    });
+    const context = { tzOffsetMinutes: 330, dayStartHour: 4 };
+
+    let opt = createOptimisticFocusPreferencesState();
+    // 1. User blurs "One thing" -> commits anchorTask while IPC is in flight
+    const first = applyOptimisticFocusPreferencePatch(
+      opt,
+      base,
+      { anchorTask: "Ship auth" },
+      context
+    );
+    opt = first.nextState;
+    expect(first.preferences).toEqual({
+      anchorTask: "Ship auth",
+      anchorApps: [],
+      dailyGoalBlocks: 4,
+      driftWhisperEnabled: true,
+      tzOffsetMinutes: 330,
+      dayStartHour: 4
+    });
+
+    // 2. Before IPC #1 resolves, user pins VS Code -> must keep anchorTask: "Ship auth"
+    const effectiveAfterTask = resolveEffectiveFocusSummary(base, opt);
+    expect(effectiveAfterTask.anchorTask).toBe("Ship auth");
+    const second = applyOptimisticFocusPreferencePatch(
+      opt,
+      base,
+      { anchorApps: [...effectiveAfterTask.anchorApps, "VS Code"] },
+      context
+    );
+    opt = second.nextState;
+    expect(second.preferences.anchorTask).toBe("Ship auth");
+    expect(second.preferences.anchorApps).toEqual(["VS Code"]);
+
+    // 3. Before IPC #1/#2 resolve, user rapidly clicks goal + twice (4 -> 5 -> 6) and disables whisper
+    const step1 = applyOptimisticFocusPreferencePatch(
+      opt,
+      base,
+      { dailyGoalBlocks: resolveEffectiveFocusSummary(base, opt).dailyGoalBlocks + 1 },
+      context
+    );
+    opt = step1.nextState;
+    expect(step1.preferences.dailyGoalBlocks).toBe(5);
+
+    const step2 = applyOptimisticFocusPreferencePatch(
+      opt,
+      base,
+      { dailyGoalBlocks: resolveEffectiveFocusSummary(base, opt).dailyGoalBlocks + 1 },
+      context
+    );
+    opt = step2.nextState;
+    expect(step2.preferences.dailyGoalBlocks).toBe(6);
+
+    const whisperOff = applyOptimisticFocusPreferencePatch(
+      opt,
+      base,
+      { driftWhisperEnabled: false },
+      context
+    );
+    opt = whisperOff.nextState;
+    expect(whisperOff.preferences).toEqual({
+      anchorTask: "Ship auth",
+      anchorApps: ["VS Code"],
+      dailyGoalBlocks: 6,
+      driftWhisperEnabled: false,
+      tzOffsetMinutes: 330,
+      dayStartHour: 4
+    });
+    expect(opt.inFlightCount).toBe(5);
+
+    // Settling earlier saves keeps optimistic overrides until the final save settles
+    for (let i = 0; i < 4; i += 1) {
+      opt = settleOptimisticFocusPreferenceSave(opt);
+      const stillEffective = resolveEffectiveFocusSummary(base, opt);
+      expect(stillEffective.anchorTask).toBe("Ship auth");
+      expect(stillEffective.anchorApps).toEqual(["VS Code"]);
+      expect(stillEffective.dailyGoalBlocks).toBe(6);
+      expect(stillEffective.driftWhisperEnabled).toBe(false);
+    }
+
+    // Final save settles -> optimistic state clears back to canonical summary
+    opt = settleOptimisticFocusPreferenceSave(opt);
+    expect(opt.inFlightCount).toBe(0);
+    expect(resolveEffectiveFocusSummary(base, opt)).toBe(base);
+  });
+
+  test("restores failed impulse draft only when the input has not been reused", () => {
+    expect(resolveImpulseDraftAfterSubmit("", "Call dentist", true)).toBe("");
+    expect(resolveImpulseDraftAfterSubmit("", "Call dentist", undefined)).toBe("");
+    expect(resolveImpulseDraftAfterSubmit("", "Call dentist", false)).toBe("Call dentist");
+    expect(resolveImpulseDraftAfterSubmit("Next thought", "Call dentist", false)).toBe("Next thought");
   });
 });

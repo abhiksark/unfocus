@@ -232,6 +232,114 @@ export function syncInputDraft(
   return isFocused ? currentDraft : incomingCommitted;
 }
 
+export type FocusPreferencePatch = Partial<
+  Pick<
+    FocusPreferencesInput,
+    "dailyGoalBlocks" | "driftWhisperEnabled" | "anchorTask" | "anchorApps"
+  >
+>;
+
+export type OptimisticFocusPreferencesState = {
+  pendingPatch: FocusPreferencePatch;
+  inFlightCount: number;
+};
+
+/** Create an empty optimistic preference overlay with no in-flight saves. */
+export function createOptimisticFocusPreferencesState(): OptimisticFocusPreferencesState {
+  return { pendingPatch: {}, inFlightCount: 0 };
+}
+
+/** Merge committed summary preferences with any in-flight optimistic overrides. */
+export function resolveEffectiveFocusSummary(
+  summary: FocusSwitchSummary,
+  optimistic: OptimisticFocusPreferencesState
+): FocusSwitchSummary {
+  const { pendingPatch } = optimistic;
+  if (
+    pendingPatch.dailyGoalBlocks === undefined &&
+    pendingPatch.driftWhisperEnabled === undefined &&
+    pendingPatch.anchorTask === undefined &&
+    pendingPatch.anchorApps === undefined
+  ) {
+    return summary;
+  }
+  return {
+    ...summary,
+    dailyGoalBlocks: pendingPatch.dailyGoalBlocks ?? summary.dailyGoalBlocks,
+    driftWhisperEnabled: pendingPatch.driftWhisperEnabled ?? summary.driftWhisperEnabled,
+    anchorTask: pendingPatch.anchorTask ?? summary.anchorTask,
+    anchorApps: pendingPatch.anchorApps ?? summary.anchorApps
+  };
+}
+
+/** Layer a new preference patch onto in-flight edits and produce the full IPC payload. */
+export function applyOptimisticFocusPreferencePatch(
+  state: OptimisticFocusPreferencesState,
+  summary: Pick<
+    FocusSwitchSummary,
+    "dailyGoalBlocks" | "driftWhisperEnabled" | "anchorTask" | "anchorApps"
+  >,
+  patch: FocusPreferencePatch,
+  context: Pick<FocusPreferencesInput, "tzOffsetMinutes" | "dayStartHour">
+): {
+  nextState: OptimisticFocusPreferencesState;
+  preferences: FocusPreferencesInput;
+} {
+  const nextPatch: FocusPreferencePatch = {
+    ...state.pendingPatch,
+    ...patch
+  };
+  const rawGoal = nextPatch.dailyGoalBlocks ?? summary.dailyGoalBlocks;
+  const clampedGoal = Math.max(
+    MIN_GOAL_BLOCKS,
+    Math.min(MAX_GOAL_BLOCKS, Number.isFinite(rawGoal) ? Math.floor(rawGoal) : 4)
+  );
+  if (nextPatch.dailyGoalBlocks !== undefined) {
+    nextPatch.dailyGoalBlocks = clampedGoal;
+  }
+  const anchorApps = [...(nextPatch.anchorApps ?? summary.anchorApps)];
+  if (nextPatch.anchorApps !== undefined) {
+    nextPatch.anchorApps = anchorApps;
+  }
+
+  return {
+    nextState: {
+      pendingPatch: nextPatch,
+      inFlightCount: state.inFlightCount + 1
+    },
+    preferences: {
+      dailyGoalBlocks: clampedGoal,
+      driftWhisperEnabled: nextPatch.driftWhisperEnabled ?? summary.driftWhisperEnabled,
+      anchorTask: nextPatch.anchorTask ?? summary.anchorTask,
+      anchorApps,
+      tzOffsetMinutes: context.tzOffsetMinutes,
+      dayStartHour: context.dayStartHour
+    }
+  };
+}
+
+/** Clear optimistic overrides only once the last in-flight preference save settles. */
+export function settleOptimisticFocusPreferenceSave(
+  state: OptimisticFocusPreferencesState
+): OptimisticFocusPreferencesState {
+  const remaining = Math.max(0, state.inFlightCount - 1);
+  return remaining === 0
+    ? { pendingPatch: {}, inFlightCount: 0 }
+    : { pendingPatch: state.pendingPatch, inFlightCount: remaining };
+}
+
+/** Restore a failed impulse draft only when the user has not typed a replacement. */
+export function resolveImpulseDraftAfterSubmit(
+  currentDraft: string,
+  submittedText: string,
+  ok: boolean | void
+): string {
+  if (ok === false && currentDraft === "") {
+    return submittedText;
+  }
+  return currentDraft;
+}
+
 /** Calm break-return reminder line for the final seconds of a break overlay. */
 export function formatBreakReturnLine(anchor: BreakReturnAnchor | null): string | null {
   if (!anchor) return null;
