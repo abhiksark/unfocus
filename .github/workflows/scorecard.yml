@@ -1,0 +1,60 @@
+# .github/workflows/scorecard.yml
+#
+# Adapted from ossf/scorecard-action examples/scorecard.yml (v2.6.0).
+# The Scorecard API rejects published results unless this workflow keeps no
+# top-level or job env/defaults, no workflow-level write permissions, no `run`
+# steps, and only allowlisted actions in the analysis job. See
+# https://github.com/ossf/scorecard-action#workflow-restrictions
+
+name: Scorecard supply-chain security
+
+on:
+  # Branch-Protection check; only the default branch is supported.
+  branch_protection_rule:
+  # Keeps the Maintained check current.
+  schedule:
+    - cron: "15 14 * * 0"
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+# Blocks all cache access (GitHub Actions key added September 2026).
+cache-mode: none
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-24.04
+    # Scorecard only supports the default branch.
+    if: ${{ github.event.repository.default_branch == github.ref_name }}
+    permissions:
+      security-events: write # Upload SARIF to code scanning.
+      id-token: write # Sign results published to api.scorecard.dev.
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+          fail_on_publish_error: true
+
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: SARIF file
+          path: results.sarif
+          retention-days: 5
+
+      - if: ${{ always() }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: results.sarif
