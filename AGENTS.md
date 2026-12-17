@@ -1,13 +1,13 @@
 # Unfocus
 
 Unfocus is a local-first break, focus, and reflection app built with Tauri 2, a
-Rust core, SvelteKit 2, Svelte 5 runes, and Bun. Breaks cover every monitor so
+Rust core, SvelteKit 3, Svelte 5 runes, and Bun. Breaks cover every monitor so
 the eyes can rest far away; reflection pairs the observe-only Your day strip
 and break outcomes with local-first focus tracking and calm focus gamification
 (live drift feedback, focus goals, and streaks — never cloud/social
 leaderboards, never penalizing eye breaks or away rest, and never mutating the
 break timer). Toolchain pins:
-Bun `1.3.5` (`.bun-version`), Rust `1.98.0` (`rust-toolchain.toml`).
+Bun `1.4.5` (`.bun-version`), Rust `1.98.0` (`rust-toolchain.toml`).
 
 This is the repository root project-rules file. Grok loads it automatically
 (along with any matching `AGENTS.md` / `CLAUDE.md` files from the repo root

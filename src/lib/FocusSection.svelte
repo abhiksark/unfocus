@@ -13,9 +13,9 @@
     type FocusPreferencePatch,
     type FocusPreferencesInput,
     type FocusSwitchSummary
-  } from "$lib/focus-switches";
-  import type { RefreshState } from "$lib/refresh-state";
-  import type { StorageLoadHealth } from "$lib/storage-health";
+  } from "#lib/focus-switches.ts";
+  import type { RefreshState } from "#lib/refresh-state.ts";
+  import type { StorageLoadHealth } from "#lib/storage-health.ts";
 
   type Props = {
     focusSwitchRefresh: RefreshState<FocusSwitchSummary>;
