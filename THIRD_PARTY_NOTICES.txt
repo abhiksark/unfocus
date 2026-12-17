@@ -1796,7 +1796,7 @@ Declared license: MIT
 Upstream authors: Steven Fackler <sfackler@gmail.com>
 License text IDs: 0ab4d106b6faac07fb6a051815fd1b4d862d730895e2d7d7358c2f13565e7a38
 
-Rust: pin-project-lite@0.2.17
+Rust: pin-project-lite@0.2.19
 Declared license: Apache-2.0 OR MIT
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, bb28c48e3e078166e91cfc2b6db7ffebb8a0973b9e23b3df060561292d8d69ec
 
@@ -2014,17 +2014,17 @@ Declared license: MIT OR Apache-2.0
 Upstream authors: David Tolnay <dtolnay@gmail.com>
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
 
-Rust: serde@1.0.229
+Rust: serde@1.0.230
 Declared license: MIT OR Apache-2.0
 Upstream authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
 
-Rust: serde_core@1.0.229
+Rust: serde_core@1.0.230
 Declared license: MIT OR Apache-2.0
 Upstream authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
 
-Rust: serde_derive@1.0.229
+Rust: serde_derive@1.0.230
 Declared license: MIT OR Apache-2.0
 Upstream authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
@@ -2034,9 +2034,8 @@ Declared license: MIT OR Apache-2.0
 Upstream authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
 
-Rust: serde_json@1.0.151
+Rust: serde_json@1.0.157
 Declared license: MIT OR Apache-2.0
-Upstream authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 License text IDs: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3, b30df9a48463d1c99c6a66cdee623b1b0832c3811d58a80b338268d71cea190e
 
 Rust: serde_repr@0.1.21
@@ -5728,7 +5727,7 @@ Used by:
   - Rust: ordered-stream@0.2.0
   - Rust: parking@2.2.1
   - Rust: pastey@0.2.3
-  - Rust: pin-project-lite@0.2.17
+  - Rust: pin-project-lite@0.2.19
   - Rust: piper@0.2.5
   - Rust: polling@3.11.0
   - Rust: portable-atomic-util@0.2.7
@@ -5746,11 +5745,11 @@ Used by:
   - Rust: selectors@0.36.1
   - Rust: semver@1.0.28
   - Rust: serde-untagged@0.1.9
-  - Rust: serde@1.0.229
-  - Rust: serde_core@1.0.229
-  - Rust: serde_derive@1.0.229
+  - Rust: serde@1.0.230
+  - Rust: serde_core@1.0.230
+  - Rust: serde_derive@1.0.230
   - Rust: serde_derive_internals@0.29.1
-  - Rust: serde_json@1.0.151
+  - Rust: serde_json@1.0.157
   - Rust: serde_repr@0.1.21
   - Rust: servo_arc@0.4.3
   - Rust: syn@1.0.109
@@ -17744,11 +17743,11 @@ Used by:
   - Rust: rustversion@1.0.23
   - Rust: semver@1.0.28
   - Rust: serde-untagged@0.1.9
-  - Rust: serde@1.0.229
-  - Rust: serde_core@1.0.229
-  - Rust: serde_derive@1.0.229
+  - Rust: serde@1.0.230
+  - Rust: serde_core@1.0.230
+  - Rust: serde_derive@1.0.230
   - Rust: serde_derive_internals@0.29.1
-  - Rust: serde_json@1.0.151
+  - Rust: serde_json@1.0.157
   - Rust: serde_repr@0.1.21
   - Rust: syn@2.0.119
   - Rust: syn@3.0.3
@@ -18124,7 +18123,7 @@ Used by:
   - Rust: objc2-ui-kit@0.3.2
   - Rust: objc2-user-notifications@0.3.2
   - Rust: objc2-web-kit@0.3.2
-  - Rust: pin-project-lite@0.2.17
+  - Rust: pin-project-lite@0.2.19
   - Rust: portable-atomic-util@0.2.7
   - Rust: portable-atomic@1.15.0
   - Rust: r-efi@5.3.0
