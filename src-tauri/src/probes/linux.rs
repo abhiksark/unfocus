@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use super::FocusTarget;
+#[cfg(target_os = "linux")]
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -70,6 +72,19 @@ pub(super) fn validate_property(
     }
 
     Ok(())
+}
+
+/// Parse X11 `WM_CLASS` (`"instance\0Class\0"`), preferring the class token
+/// then falling back to the instance token, sanitized for in-memory display.
+fn parse_x11_wm_class(bytes: &[u8]) -> Option<String> {
+    let mut parts = bytes.split(|&byte| byte == 0);
+    let instance = parts
+        .next()
+        .and_then(|raw| super::sanitize_app_name(&String::from_utf8_lossy(raw)));
+    let class = parts
+        .next()
+        .and_then(|raw| super::sanitize_app_name(&String::from_utf8_lossy(raw)));
+    class.or(instance)
 }
 
 #[cfg(target_os = "linux")]
@@ -193,6 +208,20 @@ pub(super) fn active_window_fullscreen() -> Result<bool, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn active_window_focus() -> Result<Option<FocusTarget>, String> {
+    match session_type_value().as_deref() {
+        Some(session) if session.eq_ignore_ascii_case("x11") => x11_active_window_focus(),
+        Some(session) if session.eq_ignore_ascii_case("wayland") => wayland_active_window_focus(),
+        Some(session) => Err(format!(
+            "Linux {session} sessions are unsupported; probes require a qualified X11 session"
+        )),
+        None => {
+            Err("Linux session type is unavailable; probes require XDG_SESSION_TYPE=x11".into())
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "wayland-sway"))]
 fn wayland_idle_seconds() -> Result<u64, String> {
     super::sway::idle_seconds()
@@ -203,6 +232,11 @@ fn wayland_active_window_fullscreen() -> Result<bool, String> {
     super::sway::active_window_fullscreen()
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland-sway"))]
+fn wayland_active_window_focus() -> Result<Option<FocusTarget>, String> {
+    super::sway::active_window_focus()
+}
+
 #[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
 fn wayland_idle_seconds() -> Result<u64, String> {
     Err(super::sway::wayland_feature_disabled_error())
@@ -210,6 +244,11 @@ fn wayland_idle_seconds() -> Result<u64, String> {
 
 #[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
 fn wayland_active_window_fullscreen() -> Result<bool, String> {
+    Err(super::sway::wayland_feature_disabled_error())
+}
+
+#[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
+fn wayland_active_window_focus() -> Result<Option<FocusTarget>, String> {
     Err(super::sway::wayland_feature_disabled_error())
 }
 
@@ -273,6 +312,69 @@ fn x11_active_window_fullscreen() -> Result<bool, String> {
     Ok(states.contains(&fullscreen_atom))
 }
 
+#[cfg(target_os = "linux")]
+fn x11_active_window_focus() -> Result<Option<FocusTarget>, String> {
+    let (connection, screen_number) = connect()?;
+    let root = root(&connection, screen_number)?;
+    let active_window_atom = atom(&connection, b"_NET_ACTIVE_WINDOW")?;
+    verify_ewmh_support(&connection, root, &[active_window_atom])?;
+
+    let active_window_reply = connection
+        .get_property(false, root, active_window_atom, AtomEnum::WINDOW, 0, 1)
+        .map_err(|error| format!("active-window query failed: {error}"))?
+        .reply()
+        .map_err(|error| format!("active-window reply failed: {error}"))?;
+    let active_windows = property_values(
+        "_NET_ACTIVE_WINDOW",
+        &active_window_reply,
+        AtomEnum::WINDOW.into(),
+    )?;
+    if active_windows.len() != 1 {
+        return Err("_NET_ACTIVE_WINDOW must contain exactly one window".into());
+    }
+    let active_window = active_windows[0];
+    if active_window == 0 {
+        return Ok(None);
+    }
+
+    let is_unfocus =
+        x11_window_pid(&connection, active_window).is_some_and(|pid| pid == std::process::id());
+    let app_name = x11_window_app_name(&connection, active_window);
+    Ok(Some(FocusTarget {
+        id: u64::from(active_window),
+        is_unfocus,
+        app_name,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_app_name(connection: &RustConnection, window: Window) -> Option<String> {
+    let reply = connection
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.type_ != u32::from(AtomEnum::STRING) || reply.format != 8 {
+        return None;
+    }
+    if reply.value.len() != usize::try_from(reply.value_len).unwrap_or(usize::MAX) {
+        return None;
+    }
+    parse_x11_wm_class(&reply.value)
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_pid(connection: &RustConnection, window: Window) -> Option<u32> {
+    let pid_atom = atom(connection, b"_NET_WM_PID").ok()?;
+    let reply = connection
+        .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let values = property_values("_NET_WM_PID", &reply, AtomEnum::CARDINAL.into()).ok()?;
+    values.first().copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +403,21 @@ mod tests {
         assert!(validate_property("property", 4, 4, 8, 2, 8, 0).is_err());
         assert!(validate_property("property", 4, 4, 32, 2, 4, 0).is_err());
         assert!(validate_property("property", 4, 4, 32, 2, 8, 4).is_err());
+    }
+
+    #[test]
+    fn x11_wm_class_prefers_class_token_and_sanitizes() {
+        assert_eq!(parse_x11_wm_class(b"code\0Code\0"), Some("Code".to_owned()));
+        assert_eq!(parse_x11_wm_class(b"kitty\0\0"), Some("kitty".to_owned()));
+        assert_eq!(
+            parse_x11_wm_class(b"\0  Visual\x07 Studio\nCode  \0"),
+            Some("Visual Studio Code".to_owned())
+        );
+        assert_eq!(
+            parse_x11_wm_class(b"kitty\0  \x07\n \0"),
+            Some("kitty".to_owned())
+        );
+        assert_eq!(parse_x11_wm_class(b"\0\0"), None);
+        assert_eq!(parse_x11_wm_class(b""), None);
     }
 }

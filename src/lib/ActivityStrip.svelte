@@ -1,8 +1,18 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { tick, untrack } from "svelte";
-  import { activityIntervals, breakEventLabel, breakMarkerRefreshKey, createBreakMarkerLoader, visibleAxisLabels } from "./activity-strip";
+  import {
+    activityIntervals,
+    activityStripBoundaries,
+    breakEventLabel,
+    breakMarkerRefreshKey,
+    createBreakMarkerLoader,
+    createFocusSwitchRangeLoader,
+    focusSwitchRefreshKey,
+    visibleAxisLabels
+  } from "./activity-strip";
   import type { BreakSummary } from "./break-summary";
+  import type { FocusSwitchSummary } from "./focus-switches";
   import type { BreakHistoryEvent } from "./history";
   import type { RefreshState } from "./refresh-state";
   import { stripAxisTicks, type TodayActivity } from "./today-activity";
@@ -14,16 +24,26 @@
     stale: boolean;
     visible: boolean;
     breakRefresh: RefreshState<BreakSummary>;
+    focusSwitchRefresh?: RefreshState<FocusSwitchSummary>;
   };
-  let { activity, endMs, dayStartHour, stale, visible, breakRefresh }: Props = $props();
+  let {
+    activity,
+    endMs,
+    dayStartHour,
+    stale,
+    visible,
+    breakRefresh,
+    focusSwitchRefresh
+  }: Props = $props();
   let events = $state<BreakHistoryEvent[]>([]);
+  let focusSwitchBuckets = $state<number[] | null>(null);
   let markersFailed = $state(false);
   let markersLoading = $state(true);
   let focusedIndex = $state(47);
   let selectedIndex = $state<number | null>(null);
   let stripElement: HTMLDivElement;
   let readoutElement: HTMLDivElement;
-  const intervals = $derived(activityIntervals(activity, endMs, events));
+  const intervals = $derived(activityIntervals(activity, endMs, events, focusSwitchBuckets));
   const selected = $derived(selectedIndex === null ? null : intervals[selectedIndex]);
   const ticks = $derived(stripAxisTicks(activity.windowSeconds, endMs, dayStartHour));
   $effect(() => {
@@ -53,6 +73,30 @@
       void markerLoader.load(Math.max(0, endMs - activity.windowSeconds * 1_000), endMs);
     });
     return () => markerLoader.cancel();
+  });
+  const switchKey = $derived(
+    visible && !stale && focusSwitchRefresh?.status === "fresh"
+      ? focusSwitchRefreshKey(focusSwitchRefresh.data, endMs)
+      : ""
+  );
+  const switchLoader = createFocusSwitchRangeLoader(
+    (request) => invoke<number[]>("get_focus_switch_range", request),
+    (counts) => { focusSwitchBuckets = counts; },
+    () => { focusSwitchBuckets = null; }
+  );
+  $effect(() => {
+    const key = switchKey;
+    if (!key) {
+      focusSwitchBuckets = null;
+      return;
+    }
+    untrack(() => {
+      const boundaries = activityStripBoundaries(activity.windowSeconds, endMs, activity.strip.length);
+      if (boundaries.length >= 2) {
+        void switchLoader.load(boundaries);
+      }
+    });
+    return () => switchLoader.cancel();
   });
 
   function measureAxis(node: HTMLDivElement, _layout: unknown) {
@@ -108,7 +152,13 @@
 <div class="activity-chart">
 <div class="chart-note">Each bar represents 30 minutes. Hover or focus a bar for details.</div>
 <div class="plot">
-<div class="strip" bind:this={stripElement} role="group" aria-label={stale ? "Last-known activity, half-hour intervals" : "Activity, half-hour intervals"}>
+<div
+  class="strip"
+  bind:this={stripElement}
+  role="group"
+  aria-label={stale ? "Last-known activity, half-hour intervals" : "Activity, half-hour intervals"}
+  onmouseleave={() => (selectedIndex = null)}
+>
   {#each intervals as interval, index (index)}
     <button
       type="button"

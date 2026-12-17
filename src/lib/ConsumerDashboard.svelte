@@ -56,7 +56,12 @@
     type TodayActivity
   } from "#lib/today-activity.ts";
 
+  import type {
+    FocusPreferencesInput,
+    FocusSwitchSummary
+  } from "#lib/focus-switches.ts";
   import ActivityStrip from "./ActivityStrip.svelte";
+  import FocusSection from "./FocusSection.svelte";
   import { activityWindowLabel } from "./activity-strip";
 
   type SettingsResult = "saved" | "reset" | null;
@@ -83,6 +88,11 @@
     breakStorageHealth: StorageLoadHealth | null;
     breakRecoveryPending: "retry" | "startNew" | null;
     breakRecoveryError: "operation" | "followUp" | null;
+    focusSwitchRefresh: RefreshState<FocusSwitchSummary>;
+    focusSwitchStorageHealth: StorageLoadHealth | null;
+    focusSwitchRecoveryPending: "retry" | "startNew" | null;
+    focusSwitchRecoveryError: "operation" | "followUp" | null;
+    focusMutationError: string | null;
     dayStartHour: number;
     savedSettings: ReminderSettings | null;
     settingsStorageHealth: StorageLoadHealth | null;
@@ -125,6 +135,13 @@
     onStartNewActivity: () => void;
     onRetryBreakHistory: () => void;
     onStartNewBreakHistory: () => void;
+    onRetryFocusSwitchHistory: () => void;
+    onStartNewFocusSwitchHistory: () => void;
+    onSaveFocusPreferences: (preferences: FocusPreferencesInput) => Promise<void> | void;
+    onSnoozeFocusWhisper: (minutes: number) => Promise<void> | void;
+    onAddParkedImpulse: (text: string) => Promise<boolean> | void;
+    onRemoveParkedImpulse: (id: number) => Promise<void> | void;
+    onClearParkedImpulses: () => Promise<void> | void;
   };
 
   let {
@@ -148,6 +165,11 @@
     breakStorageHealth,
     breakRecoveryPending,
     breakRecoveryError,
+    focusSwitchRefresh,
+    focusSwitchStorageHealth,
+    focusSwitchRecoveryPending,
+    focusSwitchRecoveryError,
+    focusMutationError,
     dayStartHour,
     savedSettings,
     settingsStorageHealth,
@@ -189,7 +211,14 @@
     onRetryActivity,
     onStartNewActivity,
     onRetryBreakHistory,
-    onStartNewBreakHistory
+    onStartNewBreakHistory,
+    onRetryFocusSwitchHistory,
+    onStartNewFocusSwitchHistory,
+    onSaveFocusPreferences,
+    onSnoozeFocusWhisper,
+    onAddParkedImpulse,
+    onRemoveParkedImpulse,
+    onClearParkedImpulses
   }: Props = $props();
 
   const progress = $derived(focusProgress(reminderStatus, savedSettings));
@@ -652,6 +681,24 @@
 
   <hr class="rule" />
 
+  <FocusSection
+    {focusSwitchRefresh}
+    {focusSwitchStorageHealth}
+    {focusSwitchRecoveryPending}
+    {focusSwitchRecoveryError}
+    {focusMutationError}
+    {dayStartHour}
+    {onRetryFocusSwitchHistory}
+    {onStartNewFocusSwitchHistory}
+    onSavePreferences={onSaveFocusPreferences}
+    onSnoozeWhisper={onSnoozeFocusWhisper}
+    onAddImpulse={onAddParkedImpulse}
+    onRemoveImpulse={onRemoveParkedImpulse}
+    onClearImpulses={onClearParkedImpulses}
+  />
+
+  <hr class="rule" />
+
   <section class="section" aria-labelledby="today-title">
     <div class="section-head">
       <h2 id="today-title" class="t-title">Your day</h2>
@@ -770,9 +817,11 @@
           </div>
         </div>
 
-        <p class="t-micro stretch-note">{todayActivity.deepBlockCount} activity {todayActivity.deepBlockCount === 1 ? "stretch" : "stretches"} of {formatActivityDuration(todayActivity.deepBlockMinSeconds)} or more.</p>
+        <p class="t-micro stretch-note">
+          {todayActivity.deepBlockCount} activity {todayActivity.deepBlockCount === 1 ? "stretch" : "stretches"} of {formatActivityDuration(todayActivity.deepBlockMinSeconds)} or more.
+        </p>
         <ActivityStrip activity={todayActivity} endMs={activityEndMs} {dayStartHour}
-          stale={activityRefresh.status === "stale"} {visible} {breakRefresh} />
+          stale={activityRefresh.status === "stale"} {visible} {breakRefresh} {focusSwitchRefresh} />
 
         {#if activityRefresh.status === "fresh" && activityEmpty}
           <p class="t-micro" role="status">

@@ -32,11 +32,15 @@ export type DiagnosticsReport = {
   activeWindowFullscreen: boolean | null;
   fullscreenError: string | null;
   fullscreenStatus: ProbeDiagnosticStatus;
+  focusTargetDetected?: boolean | null;
+  focusError?: string | null;
+  focusStatus?: ProbeDiagnosticStatus;
   /** Present on current builds; older reports may omit it. */
   probeBackend?: ProbeBackend | null;
   storage: {
     activityHistory: StorageDiagnostic;
     breakLedger: StorageDiagnostic;
+    focusSwitches?: StorageDiagnostic;
     reminderSettings: StorageDiagnostic;
   };
   tray: {
@@ -58,8 +62,10 @@ export function diagnosticsHealth(
     report.monitorError ||
     report.idleError ||
     report.fullscreenError ||
+    report.focusError ||
     report.storage.activityHistory.status === "unavailable" ||
     report.storage.breakLedger.status === "unavailable" ||
+    report.storage.focusSwitches?.status === "unavailable" ||
     report.storage.reminderSettings.status === "unavailable" ||
     report.tray.error
   ) {

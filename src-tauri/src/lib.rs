@@ -4,6 +4,7 @@ mod activity;
 mod activity_archive;
 mod break_ledger;
 mod diagnostics;
+mod focus_switches;
 #[cfg(desktop)]
 mod instance;
 /// Pure lifecycle/a11y product contract for issue #30 (compiled with unit tests).
@@ -26,6 +27,12 @@ use break_ledger::{
     BreakLedgerHandle,
 };
 use diagnostics::get_diagnostics;
+use focus_switches::{
+    add_parked_impulse, clear_parked_impulses, get_focus_block_range, get_focus_switch_range,
+    get_focus_switch_summary, remove_parked_impulse, retry_focus_switch_history,
+    save_focus_preferences, snooze_focus_whisper, start_new_focus_switch_history,
+    FocusSwitchHandle,
+};
 #[cfg(desktop)]
 use instance::handle_secondary_launch;
 #[cfg(debug_assertions)]
@@ -44,7 +51,7 @@ use reminder::{
     get_reminder_settings, get_reminder_status, pause_reminders, reset_reminder_settings,
     resume_reminders, retry_reminder_settings, save_reminder_settings,
     start_scheduler as start_reminder_scheduler, take_break_now, ReminderPresentationControllers,
-    ReminderSettingsManager,
+    ReminderReflectionHandles, ReminderSettingsManager,
 };
 use startup::{get_start_at_login, set_start_at_login};
 use std::io;
@@ -131,6 +138,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let probe_cache = ProbeCache::start()?;
     let activity_tracker = ActivityTrackerHandle::initialize(&config_dir);
     let break_ledger = BreakLedgerHandle::initialize(&config_dir);
+    let focus_switches = FocusSwitchHandle::initialize(&config_dir);
     let overlay_controller = OverlayController::start(app.handle().clone())?;
     let pre_break_cue_controller = PreBreakCueController::default();
     let tray_status = TrayStatus::default();
@@ -146,6 +154,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if !app.manage(break_ledger.clone()) {
         return Err(io::Error::other("break event ledger was already managed").into());
     }
+    if !app.manage(focus_switches.clone()) {
+        return Err(io::Error::other("focus switch tracker was already managed").into());
+    }
     if !app.manage(overlay_controller.clone()) {
         return Err(io::Error::other("overlay controller was already managed").into());
     }
@@ -158,8 +169,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let reminder_control = start_reminder_scheduler(
         app.handle().clone(),
         probe_cache,
-        activity_tracker,
-        break_ledger,
+        ReminderReflectionHandles {
+            activity_tracker,
+            break_ledger,
+            focus_switches,
+        },
         ReminderPresentationControllers::new(overlay_controller.clone(), pre_break_cue_controller),
         settings_manager,
         tray_status.clone(),
@@ -265,6 +279,16 @@ pub fn run() {
             get_break_summary,
             retry_break_ledger,
             start_new_break_ledger,
+            get_focus_switch_summary,
+            get_focus_switch_range,
+            get_focus_block_range,
+            save_focus_preferences,
+            snooze_focus_whisper,
+            add_parked_impulse,
+            remove_parked_impulse,
+            clear_parked_impulses,
+            retry_focus_switch_history,
+            start_new_focus_switch_history,
             get_reminder_settings,
             retry_reminder_settings,
             get_reminder_status,

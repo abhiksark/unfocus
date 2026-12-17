@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { activityIntervals, activityShares, activityWindowLabel, breakEventLabel, createBreakMarkerLoader, visibleAxisLabels } from "./activity-strip";
+import { activityIntervals, activityShares, activityStripBoundaries, activityWindowLabel, breakEventLabel, createBreakMarkerLoader, visibleAxisLabels } from "./activity-strip";
 import type { BreakHistoryEvent } from "./history";
 
 describe("activity interval presentation", () => {
@@ -86,4 +86,27 @@ test("late marker responses cannot replace a newer window or survive cancellatio
   requests[3].reject();
   await failed;
   expect(failures).toBe(1);
+});
+
+test("activityStripBoundaries and activityIntervals include per-bucket focus switches", () => {
+  const endMs = 1_700_000_000_000;
+  const boundaries = activityStripBoundaries(3_600, endMs, 2);
+  expect(boundaries).toEqual([endMs - 3_600_000, endMs - 1_800_000, endMs]);
+
+  const intervals = activityIntervals(
+    {
+      windowSeconds: 3_600,
+      strip: [
+        { activeRatio: 0.5, afkRatio: 0 },
+        { activeRatio: 1, afkRatio: 0 }
+      ]
+    },
+    endMs,
+    [],
+    [0, 9]
+  );
+  expect(intervals[0].focusSwitches).toBe(0);
+  expect(intervals[0].details).not.toContain("switch");
+  expect(intervals[1].focusSwitches).toBe(9);
+  expect(intervals[1].details).toContain("9 switches");
 });

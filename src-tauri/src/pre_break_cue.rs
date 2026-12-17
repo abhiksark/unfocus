@@ -38,6 +38,7 @@ const X11_CUE_HEIGHT: f64 = MACOS_CUE_HEIGHT;
 const X11_CUE_TOP_GAP: f64 = MACOS_CUE_TOP_GAP;
 const CUE_PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const PREVIEW_CLOSE_MILLISECONDS: u64 = 17_000;
+const DRIFT_WHISPER_CLOSE_MILLISECONDS: u64 = 5_000;
 const JAVASCRIPT_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 static CUE_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -59,6 +60,36 @@ fn cue_platform_initialization_script(platform: CueFrontendPlatform) -> &'static
     match platform {
         CueFrontendPlatform::Macos => r#"window.__UNFOCUS_PRE_BREAK_CUE_PLATFORM__ = "macos";"#,
         CueFrontendPlatform::Linux => r#"window.__UNFOCUS_PRE_BREAK_CUE_PLATFORM__ = "linux";"#,
+    }
+}
+
+pub(crate) fn js_global_assignment_script<T: Serialize>(
+    global_name: &str,
+    value: &T,
+) -> Result<String, String> {
+    if global_name.is_empty()
+        || global_name.starts_with(|ch: char| ch.is_ascii_digit())
+        || !global_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+    {
+        return Err("invalid JS global identifier".into());
+    }
+    let json = serde_json::to_string(value)
+        .map_err(|error| format!("could not serialize {global_name} payload: {error}"))?;
+    let escaped = json
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    Ok(format!("window.{global_name} = {escaped};"))
+}
+
+fn build_cue_init_script(extra_script: Option<&str>) -> String {
+    let platform = cue_platform_initialization_script(cue_frontend_platform());
+    match extra_script {
+        Some(extra) if !extra.is_empty() => format!("{platform}\n{extra}"),
+        _ => platform.to_owned(),
     }
 }
 
@@ -172,11 +203,16 @@ fn close_cue_window_on_main(app: &AppHandle, label: &str) -> Result<(), String> 
     let result = window
         .close()
         .map_err(|error| format!("could not close pre-break cue {label}: {error}"));
-    if result.is_ok() && label.starts_with("cue-preview-") {
-        if let (Some((run_id, _)), Some(main)) = (
-            cue_parameters_from_label(label),
-            app.get_webview_window("main"),
-        ) {
+    if result.is_ok() {
+        if let (
+            Some(ParsedCueLabel {
+                mode: CueMode::Preview,
+                run_id,
+                ..
+            }),
+            Some(main),
+        ) = (parse_cue_label(label), app.get_webview_window("main"))
+        {
             let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('unfocus-pre-break-cue-preview-ended', {{ detail: {{ runId: {run_id} }} }}))"));
         }
     }
@@ -479,17 +515,32 @@ fn parse_canonical_u64(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-fn cue_parameters_from_label(label: &str) -> Option<(u64, u64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CueMode {
+    Scheduled,
+    Preview,
+    Drift,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedCueLabel {
+    mode: CueMode,
+    run_id: u64,
+    deadline_ms: u64,
+}
+
+fn parse_cue_label(label: &str) -> Option<ParsedCueLabel> {
     let mut parts = label.split('-');
     if parts.next()? != "cue" {
         return None;
     }
-    let run = parts.next()?;
-    let run_id = if run == "preview" {
-        parse_canonical_u64(parts.next()?)?
-    } else {
-        parse_canonical_u64(run)?
+    let second = parts.next()?;
+    let (mode, run_str) = match second {
+        "preview" => (CueMode::Preview, parts.next()?),
+        "drift" => (CueMode::Drift, parts.next()?),
+        _ => (CueMode::Scheduled, second),
     };
+    let run_id = parse_canonical_u64(run_str)?;
     let deadline_ms = parse_canonical_u64(parts.next()?)?;
     if parts.next().is_some()
         || run_id == 0
@@ -499,12 +550,35 @@ fn cue_parameters_from_label(label: &str) -> Option<(u64, u64)> {
     {
         return None;
     }
-    Some((run_id, deadline_ms))
+    Some(ParsedCueLabel {
+        mode,
+        run_id,
+        deadline_ms,
+    })
+}
+
+fn cue_parameters_from_label(label: &str) -> Option<(u64, u64)> {
+    parse_cue_label(label).map(|parsed| (parsed.run_id, parsed.deadline_ms))
+}
+
+fn authorize_skip_cue_caller(label: &str) -> Result<ParsedCueLabel, String> {
+    let parsed = parse_cue_label(label)
+        .ok_or("this command is only available to a valid pre-break cue window")?;
+    if parsed.mode == CueMode::Drift {
+        return Err("drift whispers cannot skip breaks".into());
+    }
+    Ok(parsed)
+}
+
+fn authorize_interactive_cue_caller(label: &str, requested_enabled: bool) -> Result<bool, String> {
+    let parsed = parse_cue_label(label)
+        .ok_or("this command is only available to a valid pre-break cue window")?;
+    Ok(parsed.mode != CueMode::Drift && requested_enabled)
 }
 
 #[tauri::command]
 pub(crate) async fn prepare_pre_break_cue(window: WebviewWindow) -> Result<CueLayout, String> {
-    if cue_parameters_from_label(window.label()).is_none() {
+    if parse_cue_label(window.label()).is_none() {
         return Err("this command is only available to a valid pre-break cue window".into());
     }
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -527,16 +601,15 @@ pub(crate) async fn prepare_pre_break_cue(window: WebviewWindow) -> Result<CueLa
 
 #[tauri::command]
 pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), String> {
-    let (run_id, deadline) = cue_parameters_from_label(window.label())
-        .ok_or("this command is only available to a valid pre-break cue window")?;
+    let parsed = authorize_skip_cue_caller(window.label())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    if now >= u128::from(deadline) {
+    if now >= u128::from(parsed.deadline_ms) {
         return Err("this cue has already ended".into());
     }
-    if window.label().starts_with("cue-preview-") {
+    if parsed.mode == CueMode::Preview {
         let controller = window.state::<PreBreakCueController>();
         let preview = {
             let mut state = controller.state();
@@ -550,7 +623,7 @@ pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), Stri
             }
             state
                 .lifecycle
-                .close_preview(run_id)
+                .close_preview(parsed.run_id)
                 .map_err(|error| error.message())?;
             state.preview.take().ok_or("preview already closed")?
         };
@@ -559,6 +632,7 @@ pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), Stri
         return Ok(());
     }
     let control = window.state::<ReminderControl>().inner().clone();
+    let run_id = parsed.run_id;
     tauri::async_runtime::spawn_blocking(move || control.request(ReminderAction::SkipCue(run_id)))
         .await
         .map_err(|error| format!("cue skip task failed: {error}"))??;
@@ -570,10 +644,8 @@ pub(crate) fn set_pre_break_cue_interactive(
     window: WebviewWindow,
     enabled: bool,
 ) -> Result<(), String> {
-    if cue_parameters_from_label(window.label()).is_none() {
-        return Err("this command is only available to a valid pre-break cue window".into());
-    }
-    interaction::set_enabled(&window, enabled)
+    let effective_enabled = authorize_interactive_cue_caller(window.label(), enabled)?;
+    interaction::set_enabled(&window, effective_enabled)
 }
 
 #[tauri::command]
@@ -581,7 +653,7 @@ pub(crate) fn set_pre_break_cue_visibility(
     window: WebviewWindow,
     visible: bool,
 ) -> Result<(), String> {
-    if cue_parameters_from_label(window.label()).is_none() {
+    if parse_cue_label(window.label()).is_none() {
         return Err("this command is only available to a valid pre-break cue window".into());
     }
     if !visible {
@@ -880,6 +952,18 @@ impl PreBreakCueController {
         Ok(cancelled)
     }
 
+    fn reserve_drift_whisper<LiveOverlayOccupied>(
+        &self,
+        run_id: u64,
+        overlay_occupied: bool,
+        live_overlay_occupied: LiveOverlayOccupied,
+    ) -> Result<Arc<AtomicBool>, CueStartError>
+    where
+        LiveOverlayOccupied: FnOnce() -> bool,
+    {
+        self.reserve_preview_at_boundary(run_id, || overlay_occupied || live_overlay_occupied())
+    }
+
     fn activate_preview(&self, run_id: u64, label: String) -> bool {
         let mut state = self.state();
         if state.lifecycle.occupancy != CueOccupancy::Preview(run_id) {
@@ -947,6 +1031,72 @@ impl PreBreakCueController {
         }
     }
 
+    pub(crate) fn cancel_for_overlay_start(&self, app: &AppHandle) {
+        self.cancel_for_reminder_action(app);
+    }
+
+    pub(crate) fn show_drift_whisper(
+        &self,
+        app: &AppHandle,
+        trigger: &crate::focus_switches::DriftWhisperTrigger,
+        overlay_occupied: bool,
+        now: SystemTime,
+    ) {
+        if !pre_break_cue_platform_enabled(
+            crate::probes::qualified_x11_session(),
+            cfg!(target_os = "macos"),
+        ) {
+            return;
+        }
+        let Ok(deadline_ms) = cue_deadline_ms(now, DRIFT_WHISPER_CLOSE_MILLISECONDS) else {
+            return;
+        };
+        let Ok(whisper_script) = js_global_assignment_script("__UNFOCUS_DRIFT_WHISPER__", trigger)
+        else {
+            return;
+        };
+        let run_id = next_cue_run_id();
+        let Ok(cancelled) = self.reserve_drift_whisper(run_id, overlay_occupied, || {
+            app.try_state::<OverlayController>()
+                .is_some_and(|overlay| overlay.has_active_run())
+        }) else {
+            return;
+        };
+        self.close_retiring(app);
+        let label = format!("cue-drift-{run_id}-{deadline_ms}");
+        if parse_cue_label(&label)
+            != Some(ParsedCueLabel {
+                mode: CueMode::Drift,
+                run_id,
+                deadline_ms,
+            })
+        {
+            self.fail_preview(run_id);
+            return;
+        }
+        let controller = self.clone();
+        let worker_app = app.clone();
+        let worker_cancelled = Arc::clone(&cancelled);
+        if std::thread::Builder::new()
+            .name("unfocus-drift-whisper".into())
+            .spawn(move || {
+                run_drift_whisper_lifecycle(
+                    worker_app,
+                    controller,
+                    run_id,
+                    deadline_ms,
+                    label,
+                    whisper_script,
+                    worker_cancelled,
+                );
+            })
+            .is_err()
+        {
+            cancelled.store(true, Ordering::Release);
+            self.fail_preview(run_id);
+        }
+    }
+
     fn close_retiring(&self, app: &AppHandle) {
         let label = self.state().retiring.take();
         if let Some(label) = label {
@@ -986,21 +1136,112 @@ pub(crate) struct PreBreakCuePreview {
     closes_after_ms: u64,
 }
 
+fn sleep_until_cue_deadline(deadline_ms: u64, cancelled: Option<&AtomicBool>) {
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+            });
+        let remaining_ms = deadline_ms.saturating_sub(now_ms);
+        if remaining_ms == 0 {
+            return;
+        }
+        let step_ms = if cancelled.is_some() {
+            remaining_ms.min(200)
+        } else {
+            remaining_ms
+        };
+        std::thread::sleep(Duration::from_millis(step_ms));
+    }
+}
+
+fn create_cue_window_on_main(
+    app: &AppHandle,
+    controller: &PreBreakCueController,
+    run_id: u64,
+    label: String,
+    extra_init_script: Option<String>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<CreatedCue, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let main_app = app.clone();
+    let main_cancelled = Arc::clone(cancelled);
+    if let Err(error) = app.run_on_main_thread(move || {
+        let _ = sender.send(create_cue_window(
+            &main_app,
+            label,
+            extra_init_script,
+            main_cancelled,
+        ));
+    }) {
+        cancelled.store(true, Ordering::Release);
+        controller.fail_preview(run_id);
+        return Err(format!("could not schedule cue window creation: {error}"));
+    }
+
+    let creation = receiver
+        .recv_timeout(CUE_PAGE_LOAD_TIMEOUT)
+        .map_err(|error| {
+            cancelled.store(true, Ordering::Release);
+            controller.fail_preview(run_id);
+            format!("cue window creation did not finish: {error}")
+        })?;
+    match creation {
+        Ok(Some(cue)) => Ok(cue),
+        Ok(None) => {
+            controller.fail_preview(run_id);
+            Err("cue window creation was cancelled".into())
+        }
+        Err(error) => {
+            controller.fail_preview(run_id);
+            Err(error)
+        }
+    }
+}
+
+fn run_drift_whisper_lifecycle(
+    app: AppHandle,
+    controller: PreBreakCueController,
+    run_id: u64,
+    deadline_ms: u64,
+    label: String,
+    whisper_script: String,
+    cancelled: Arc<AtomicBool>,
+) {
+    let Ok(cue) = create_cue_window_on_main(
+        &app,
+        &controller,
+        run_id,
+        label,
+        Some(whisper_script),
+        &cancelled,
+    ) else {
+        return;
+    };
+    if !controller.activate_preview(run_id, cue.label.clone()) {
+        cue.cancelled.store(true, Ordering::Release);
+        request_cue_window_close(&app, cue.label, "production cue took precedence");
+        return;
+    }
+    sleep_until_cue_deadline(deadline_ms, Some(cancelled.as_ref()));
+    let _ = controller.close_preview(&app, run_id);
+}
+
 fn schedule_preview_auto_close(
     app: AppHandle,
     controller: PreBreakCueController,
     run_id: u64,
     deadline_ms: u64,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name("unfocus-pre-break-cue-preview".into())
         .spawn(move || {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| {
-                    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-                });
-            std::thread::sleep(Duration::from_millis(deadline_ms.saturating_sub(now_ms)));
+            sleep_until_cue_deadline(deadline_ms, Some(cancelled.as_ref()));
             let _ = controller.close_preview(&app, run_id);
         })
         .map(|_| ())
@@ -1031,40 +1272,19 @@ fn show_pre_break_cue_preview(
         return Err("generated cue preview label was invalid".into());
     }
 
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let main_app = app.clone();
-    let main_cancelled = Arc::clone(&cancelled);
-    let main_label = label.clone();
-    if let Err(error) = app.run_on_main_thread(move || {
-        let _ = sender.send(create_cue_window(&main_app, main_label, main_cancelled));
-    }) {
-        cancelled.store(true, Ordering::Release);
-        controller.fail_preview(run_id);
-        return Err(format!("could not schedule cue preview creation: {error}"));
-    }
-
-    let creation = receiver
-        .recv_timeout(CUE_PAGE_LOAD_TIMEOUT)
-        .map_err(|error| {
-            cancelled.store(true, Ordering::Release);
-            controller.fail_preview(run_id);
-            format!("cue preview creation did not finish: {error}")
-        })?;
-    let Some(cue) = creation.inspect_err(|_| {
-        controller.fail_preview(run_id);
-    })?
-    else {
-        controller.fail_preview(run_id);
-        return Err("cue preview creation was cancelled".into());
-    };
+    let cue = create_cue_window_on_main(app, controller, run_id, label, None, &cancelled)?;
     if !controller.activate_preview(run_id, cue.label.clone()) {
         cue.cancelled.store(true, Ordering::Release);
         request_cue_window_close(app, cue.label, "production cue took precedence");
         return Err("a scheduled pre-break cue took precedence".into());
     }
-    if let Err(error) =
-        schedule_preview_auto_close(app.clone(), controller.clone(), run_id, deadline_ms)
-    {
+    if let Err(error) = schedule_preview_auto_close(
+        app.clone(),
+        controller.clone(),
+        run_id,
+        deadline_ms,
+        cancelled,
+    ) {
         let _ = controller.close_preview(app, run_id);
         return Err(error);
     }
@@ -1160,8 +1380,9 @@ impl PreBreakCue {
         match self.slot.as_ref()? {
             CueSlot::Active { revision, cue }
                 if !cue.cancelled.load(Ordering::Acquire)
-                    && cue_parameters_from_label(&cue.label)
-                        .is_some_and(|(active, _)| active == run_id) =>
+                    && parse_cue_label(&cue.label).is_some_and(|parsed| {
+                        parsed.mode == CueMode::Scheduled && parsed.run_id == run_id
+                    }) =>
             {
                 Some(*revision)
             }
@@ -1352,7 +1573,7 @@ fn schedule_cue_creation(
     let run_id = next_cue_run_id();
     let label = format!("cue-{run_id}-{deadline_ms}");
     app.run_on_main_thread(move || {
-        let result = create_cue_window(&main_app, label, main_cancelled);
+        let result = create_cue_window(&main_app, label, None, main_cancelled);
         let _ = sender.send(result);
     })
     .map_err(|error| format!("could not schedule cue window creation: {error}"))?;
@@ -1363,9 +1584,45 @@ fn schedule_cue_creation(
     })
 }
 
+fn spawn_cue_readiness_worker(
+    app: &AppHandle,
+    label: &str,
+    cancelled: &Arc<AtomicBool>,
+    ready_receiver: mpsc::Receiver<()>,
+) -> Result<(), String> {
+    let ready_app = app.clone();
+    let ready_label = label.to_owned();
+    let ready_cancelled = Arc::clone(cancelled);
+    std::thread::Builder::new()
+        .name("unfocus-pre-break-cue-ready".into())
+        .spawn(
+            move || match ready_receiver.recv_timeout(CUE_PAGE_LOAD_TIMEOUT) {
+                Ok(()) if !ready_cancelled.load(Ordering::Acquire) => {
+                    // The cue page owns native visibility so GTK does not retain
+                    // a stale transparent frame during the quiet interval.
+                }
+                Ok(()) => {
+                    request_cue_window_close(&ready_app, ready_label, "cue startup was cancelled");
+                }
+                Err(error) => {
+                    if !ready_cancelled.load(Ordering::Acquire) {
+                        eprintln!("pre-break cue did not finish loading: {error}");
+                    }
+                    request_cue_window_close(&ready_app, ready_label, "cue page did not load");
+                }
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| {
+            let _ = close_cue_window_on_main(app, label);
+            format!("could not start the cue readiness worker: {error}")
+        })
+}
+
 fn create_cue_window(
     app: &AppHandle,
     label: String,
+    extra_init_script: Option<String>,
     cancelled: Arc<AtomicBool>,
 ) -> CueCreationResult {
     if cancelled.load(Ordering::Acquire) {
@@ -1381,14 +1638,15 @@ fn create_cue_window(
         monitor.scale_factor(),
         cfg!(target_os = "macos"),
     )?;
-    if cue_parameters_from_label(&label).is_none() {
+    let Some(parsed) = parse_cue_label(&label) else {
         return Err("generated cue label was invalid".into());
-    }
+    };
 
+    let init_script = build_cue_init_script(extra_init_script.as_deref());
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     let window_builder =
         WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .initialization_script(cue_platform_initialization_script(cue_frontend_platform()))
+            .initialization_script(&init_script)
             .title("Unfocus eye break reminder")
             .position(geometry.x, geometry.y)
             .inner_size(geometry.width, geometry.height)
@@ -1427,42 +1685,18 @@ fn create_cue_window(
         let _ = window.close();
         return Err(error);
     }
-    if let Err(error) = interaction::start(&window, Arc::clone(&cancelled)) {
-        let _ = close_cue_window_on_main(app, &label);
-        return Err(error);
+    if parsed.mode != CueMode::Drift {
+        if let Err(error) = interaction::start(&window, Arc::clone(&cancelled)) {
+            let _ = close_cue_window_on_main(app, &label);
+            return Err(error);
+        }
     }
     if cancelled.load(Ordering::Acquire) {
         let _ = close_cue_window_on_main(app, &label);
         return Ok(None);
     }
 
-    let ready_app = app.clone();
-    let ready_label = label.clone();
-    let ready_cancelled = Arc::clone(&cancelled);
-    std::thread::Builder::new()
-        .name("unfocus-pre-break-cue-ready".into())
-        .spawn(
-            move || match ready_receiver.recv_timeout(CUE_PAGE_LOAD_TIMEOUT) {
-                Ok(()) if !ready_cancelled.load(Ordering::Acquire) => {
-                    // The cue page owns native visibility so GTK does not retain
-                    // a stale transparent frame during the quiet interval.
-                }
-                Ok(()) => {
-                    request_cue_window_close(&ready_app, ready_label, "cue startup was cancelled");
-                }
-                Err(error) => {
-                    if !ready_cancelled.load(Ordering::Acquire) {
-                        eprintln!("pre-break cue did not finish loading: {error}");
-                    }
-                    request_cue_window_close(&ready_app, ready_label, "cue page did not load");
-                }
-            },
-        )
-        .map_err(|error| {
-            let _ = close_cue_window_on_main(app, &label);
-            format!("could not start the cue readiness worker: {error}")
-        })?;
-
+    spawn_cue_readiness_worker(app, &label, &cancelled, ready_receiver)?;
     Ok(Some(CreatedCue { label, cancelled }))
 }
 
@@ -2023,5 +2257,206 @@ mod tests {
             controller.reserve_preview_at_boundary(8, || overlay_starting.load(Ordering::Acquire));
 
         assert!(matches!(result, Err(CueStartError::Overlay)));
+    }
+
+    #[test]
+    fn drift_whisper_reservation_rechecks_live_overlay_after_stale_snapshot() {
+        let controller = PreBreakCueController::default();
+        let live_overlay_active = AtomicBool::new(false);
+        let sampled_overlay_occupied = live_overlay_active.load(Ordering::Acquire);
+        assert!(!sampled_overlay_occupied);
+        live_overlay_active.store(true, Ordering::Release);
+
+        let result = controller.reserve_drift_whisper(14, sampled_overlay_occupied, || {
+            live_overlay_active.load(Ordering::Acquire)
+        });
+
+        assert!(matches!(result, Err(CueStartError::Overlay)));
+        assert!(matches!(
+            controller.reserve_drift_whisper(15, true, || false),
+            Err(CueStartError::Overlay)
+        ));
+        assert!(controller
+            .reserve_drift_whisper(16, false, || false)
+            .is_ok());
+    }
+
+    #[test]
+    fn drift_cue_labels_are_strict_and_javascript_safe() {
+        assert_eq!(
+            parse_cue_label("cue-drift-4-1770000005000"),
+            Some(ParsedCueLabel {
+                mode: CueMode::Drift,
+                run_id: 4,
+                deadline_ms: 1_770_000_005_000,
+            })
+        );
+        assert_eq!(
+            parse_cue_label("cue-preview-9-1800000000000"),
+            Some(ParsedCueLabel {
+                mode: CueMode::Preview,
+                run_id: 9,
+                deadline_ms: 1_800_000_000_000,
+            })
+        );
+        assert_eq!(
+            parse_cue_label("cue-7-1800000000000"),
+            Some(ParsedCueLabel {
+                mode: CueMode::Scheduled,
+                run_id: 7,
+                deadline_ms: 1_800_000_000_000,
+            })
+        );
+        for label in [
+            "cue-drift",
+            "cue-drift-0-100",
+            "cue-drift-04-100",
+            "cue-drift-1-0",
+            "cue-drift-1-100-extra",
+            "cue-drift-9007199254740992-100",
+            "cue-drift-1-9007199254740992",
+        ] {
+            assert_eq!(parse_cue_label(label), None, "{label}");
+        }
+    }
+
+    #[test]
+    fn skip_pre_break_cue_authorization_rejects_drift_and_invalid_labels() {
+        assert!(authorize_skip_cue_caller("cue-drift-4-1770000005000").is_err());
+        assert!(authorize_skip_cue_caller("cue-drift-0-100").is_err());
+        assert!(authorize_skip_cue_caller("main").is_err());
+        assert_eq!(
+            authorize_skip_cue_caller("cue-4-1770000005000")
+                .unwrap()
+                .mode,
+            CueMode::Scheduled
+        );
+        assert_eq!(
+            authorize_skip_cue_caller("cue-preview-4-1770000005000")
+                .unwrap()
+                .mode,
+            CueMode::Preview
+        );
+
+        let mut cue = PreBreakCue::new(true, PreBreakCueController::default());
+        cue.slot = Some(CueSlot::Active {
+            revision: 7,
+            cue: CreatedCue {
+                label: "cue-drift-42-90000".into(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        });
+        assert_eq!(cue.skippable_revision(42), None);
+    }
+
+    #[test]
+    fn drift_cue_never_enables_interactive_hit_testing() {
+        assert_eq!(
+            authorize_interactive_cue_caller("cue-drift-4-1770000005000", true),
+            Ok(false)
+        );
+        assert_eq!(
+            authorize_interactive_cue_caller("cue-drift-4-1770000005000", false),
+            Ok(false)
+        );
+        assert_eq!(
+            authorize_interactive_cue_caller("cue-4-1770000005000", true),
+            Ok(true)
+        );
+        assert_eq!(
+            authorize_interactive_cue_caller("cue-preview-4-1770000005000", true),
+            Ok(true)
+        );
+        assert!(authorize_interactive_cue_caller("main", true).is_err());
+    }
+
+    #[test]
+    fn scheduled_production_cue_preempts_drift_whisper_occupancy() {
+        let controller = PreBreakCueController::default();
+        let cancelled = controller
+            .reserve_preview_at_boundary(10, || false)
+            .unwrap();
+        assert!(controller.activate_preview(10, "cue-drift-10-1800000005000".into()));
+        assert!(matches!(
+            controller.reserve_preview_at_boundary(11, || false),
+            Err(CueStartError::Preview)
+        ));
+
+        let mut lifecycle = CueLifecycle::default();
+        lifecycle.begin_preview(10, false).unwrap();
+        assert_eq!(
+            lifecycle.begin_production(),
+            ProductionStart::PreemptPreview(10)
+        );
+
+        let state_cancelled = {
+            let mut state = controller.state();
+            assert_eq!(
+                state.lifecycle.begin_production(),
+                ProductionStart::PreemptPreview(10)
+            );
+            let preempted = state.preview.take().unwrap();
+            preempted.cancelled.store(true, Ordering::Release);
+            preempted.label
+        };
+        assert_eq!(
+            state_cancelled.as_deref(),
+            Some("cue-drift-10-1800000005000")
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn js_global_assignment_script_escapes_script_breakers_and_line_separators() {
+        let anchor = crate::focus_switches::BreakReturnAnchor {
+            label: Some("</script><script>alert(1)\u{2028}\u{2029}".to_owned()),
+            parked_count: 2,
+        };
+        let script = js_global_assignment_script("__UNFOCUS_RETURN_ANCHOR__", &anchor).unwrap();
+        assert!(script.starts_with("window.__UNFOCUS_RETURN_ANCHOR__ = "));
+        assert!(script.ends_with(';'));
+        assert!(!script.contains('<'));
+        assert!(!script.contains('>'));
+        assert!(!script.contains('\u{2028}'));
+        assert!(!script.contains('\u{2029}'));
+        assert!(script.contains(r"\u003c/script\u003e\u003cscript\u003ealert(1)\u2028\u2029"));
+
+        let json_part = script
+            .strip_prefix("window.__UNFOCUS_RETURN_ANCHOR__ = ")
+            .unwrap()
+            .strip_suffix(';')
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_part).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "label": "</script><script>alert(1)\u{2028}\u{2029}",
+                "parkedCount": 2
+            })
+        );
+
+        let trigger = crate::focus_switches::DriftWhisperTrigger {
+            target_label: "</script><script>alert(1)\u{2028}\u{2029}".to_owned(),
+            minutes_left: 6,
+        };
+        let whisper_script =
+            js_global_assignment_script("__UNFOCUS_DRIFT_WHISPER__", &trigger).unwrap();
+        assert!(!whisper_script.contains('<'));
+        assert!(!whisper_script.contains('>'));
+        assert!(!whisper_script.contains('\u{2028}'));
+        assert!(!whisper_script.contains('\u{2029}'));
+        let whisper_json = whisper_script
+            .strip_prefix("window.__UNFOCUS_DRIFT_WHISPER__ = ")
+            .unwrap()
+            .strip_suffix(';')
+            .unwrap();
+        let whisper_parsed: serde_json::Value = serde_json::from_str(whisper_json).unwrap();
+        assert_eq!(
+            whisper_parsed,
+            serde_json::json!({
+                "targetLabel": "</script><script>alert(1)\u{2028}\u{2029}",
+                "minutesLeft": 6
+            })
+        );
     }
 }

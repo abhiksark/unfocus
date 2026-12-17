@@ -486,6 +486,24 @@ mod runtime {
         focused_window_is_fullscreen_from_tree(&tree_payload, focus_id)
     }
 
+    pub fn active_window_focus() -> Result<Option<super::super::FocusTarget>, String> {
+        let sock = ensure_candidate_session()?;
+        let version_payload = ipc_roundtrip(&sock, SWAY_IPC_GET_VERSION, b"")?;
+        let version = parse_sway_version_json(&version_payload)?;
+        qualify_sway_version(&version).map_err(|error| error.message())?;
+
+        let seats_payload = ipc_roundtrip(&sock, SWAY_IPC_GET_SEATS, b"")?;
+        let focus_id = focused_node_id_from_seats_json(&seats_payload)?;
+        if focus_id == 0 {
+            return Ok(None);
+        }
+        Ok(Some(super::super::FocusTarget {
+            id: focus_id,
+            is_unfocus: false,
+            app_name: None,
+        }))
+    }
+
     pub fn backend_label() -> Option<(String, bool)> {
         let Ok(sock) = ensure_candidate_session() else {
             return None;
@@ -755,7 +773,9 @@ mod runtime {
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland-sway"))]
-pub(super) use runtime::{active_window_fullscreen, backend_label, idle_seconds};
+pub(super) use runtime::{
+    active_window_focus, active_window_fullscreen, backend_label, idle_seconds,
+};
 
 #[cfg(all(target_os = "linux", not(feature = "wayland-sway")))]
 pub(super) fn wayland_feature_disabled_error() -> String {
