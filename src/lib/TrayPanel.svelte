@@ -85,7 +85,7 @@
   </div>
   {#if error}<p class="error" role="status">{error}</p>{/if}
   <footer>
-    <button type="button" disabled={view.busy} onclick={() => void controller.action("open")}>Open Unfocus <span aria-hidden="true">↗</span></button>
+    <button type="button" disabled={view.busy} onclick={() => void controller.action("open")}>Open Unfocus <svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10L10 4M5.25 4H10V8.75" /></svg></button>
     <button type="button" disabled={view.busy} onclick={() => void controller.action("quit")}>Quit</button>
   </footer>
 </main>
@@ -106,7 +106,7 @@
   button:disabled { color: var(--ink-3); cursor: default; }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   footer { display: flex; justify-content: space-between; gap: var(--s2); margin-top: var(--s3); border-top: 1px solid var(--line); padding-top: var(--s2); }
-  footer button { border: 0; color: var(--ink-2); padding: var(--s1); }
+  footer button { display: inline-flex; align-items: center; gap: 4px; border: 0; color: var(--ink-2); padding: var(--s1); }
   .error { color: var(--warn); font-size: 0.75rem; margin-top: var(--s2); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   @media (prefers-color-scheme: light) { img { filter: brightness(0.15); } }

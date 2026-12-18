@@ -1,7 +1,7 @@
 <!-- src/lib/ConsumerDashboard.svelte -->
 
 <script lang="ts">
-  import type { StartAtLoginState } from "$lib/start-at-login";
+  import type { StartAtLoginState } from "#lib/start-at-login.ts";
   import {
     describeRhythm,
     focusProgress,
@@ -10,9 +10,9 @@
     syncPreviewWorkMinutes,
     type ConsumerReminderPresentation,
     type ConsumerWarning
-  } from "$lib/consumer-dashboard";
-  import { gridPreview } from "$lib/break-grid";
-  import { DASHBOARD_REMINDER_ACTIONS_LABEL } from "$lib/dashboard-a11y";
+  } from "#lib/consumer-dashboard.ts";
+  import { gridPreview } from "#lib/break-grid.ts";
+  import { DASHBOARD_REMINDER_ACTIONS_LABEL } from "#lib/dashboard-a11y.ts";
   import {
     MAX_BREAK_SECONDS,
     MAX_WORK_MINUTES,
@@ -22,39 +22,41 @@
     type ReminderSettings,
     type ReminderSettingsErrorContext,
     type ReminderSettingsValidation
-  } from "$lib/reminder-settings";
+  } from "#lib/reminder-settings.ts";
   import {
     reminderCapabilityAvailable,
     reminderPreviewLabel,
     type ReminderActionCommand,
     type ReminderStatus
-  } from "$lib/reminder-status";
-  import { dayStartOptions } from "$lib/day-start";
+  } from "#lib/reminder-status.ts";
+  import { dayStartOptions } from "#lib/day-start.ts";
   import {
     storageUnavailable,
     storageUnavailableCopy,
     type StorageLoadHealth
-  } from "$lib/storage-health";
+  } from "#lib/storage-health.ts";
   import {
     breakOutcomeStats,
     breakRefreshCaption,
     isBreakDayEmpty,
     weekBreakCaption,
     type BreakSummary
-  } from "$lib/break-summary";
-  import type { RefreshState } from "$lib/refresh-state";
-  import { reflectionRecoveryFeedback } from "$lib/reflection-resource";
+  } from "#lib/break-summary.ts";
+  import type { RefreshState } from "#lib/refresh-state.ts";
+  import { reflectionRecoveryFeedback } from "#lib/reflection-resource.ts";
   import {
     activityFootnote,
     activityStatusCaption,
+    deepBlockCaption,
     formatActivityDuration,
+    formatActivityPeriodLine,
     isActivityWindowEmpty,
     isActivityWindowStarting,
     todayErrorCaption,
     todayLoadingCaption,
     todayStaleCaption,
     type TodayActivity
-  } from "$lib/today-activity";
+  } from "#lib/today-activity.ts";
 
   import ActivityStrip from "./ActivityStrip.svelte";
   import { activityWindowLabel } from "./activity-strip";
@@ -606,6 +608,37 @@
           {/if}
         </form>
 
+        {#if startup.status?.supported || startup.error}
+          <div class="setting-field">
+            <label class="setting-toggle">
+              <input
+                type="checkbox"
+                checked={startup.status?.enabled ?? false}
+                disabled={startup.pending || startup.status === null}
+                aria-describedby="startup-setting-description"
+                onchange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  event.currentTarget.checked = startup.status?.enabled ?? false;
+                  onStartupChange(enabled);
+                }}
+              />
+              Start at login
+            </label>
+            <p id="startup-setting-description" class="t-micro">
+              Start reminders quietly in the tray after you log in. Saved immediately.
+            </p>
+            {#if startup.pending}
+              <p class="t-micro" role="status">Updating startup setting…</p>
+            {/if}
+            {#if startup.error}
+              <p class="t-micro form-error" role="alert">Could not confirm start at login: {startup.error}</p>
+              <button class="btn-ghost" type="button" onclick={onStartupRetry} disabled={startup.pending}>
+                Retry reading startup setting
+              </button>
+            {/if}
+          </div>
+        {/if}
+
         <details class="advanced">
           <summary>Advanced</summary>
           <p>Review technical health details and native probe controls.</p>
@@ -615,34 +648,12 @@
         </details>
       </div>
     {/if}
-    {#if startup.status?.supported || startup.error}
-      <div class="setting-field">
-        <label class="setting-toggle">
-          <input
-            type="checkbox"
-            checked={startup.status?.enabled ?? false}
-            disabled={startup.pending || startup.status === null}
-            aria-describedby="startup-setting-description"
-            onchange={(event) => {
-              const enabled = event.currentTarget.checked;
-              event.currentTarget.checked = startup.status?.enabled ?? false;
-              onStartupChange(enabled);
-            }}
-          />
-          Start at login
-        </label>
-        <p id="startup-setting-description" class="t-micro">
-          Start reminders quietly in the tray after you log in. Saved immediately.
-        </p>
-        {#if startup.pending}
-          <p class="t-micro" role="status">Updating startup setting…</p>
-        {/if}
-        {#if startup.error}
-          <p class="t-micro form-error" role="alert">Could not confirm start at login: {startup.error}</p>
-          <button class="btn-ghost" type="button" onclick={onStartupRetry} disabled={startup.pending}>
-            Retry reading startup setting
-          </button>
-        {/if}
+    {#if (!timingEditorExpanded || settingsRecovery.unavailable) && startup.error}
+      <div class="startup-inline-error">
+        <p class="t-micro form-error" role="alert">Could not confirm start at login: {startup.error}</p>
+        <button class="btn-ghost" type="button" onclick={onStartupRetry} disabled={startup.pending}>
+          Retry reading startup setting
+        </button>
       </div>
     {/if}
     <div class="settings-confirmation t-micro" aria-live="polite">
@@ -667,8 +678,14 @@
     </div>
     <div class="section-context">
       <div class="period-context">
-        <p class="t-micro">{todayActivity?.windowLabel ?? "Last 24 hours"} · {activityKind}</p>
-        {#if activityRange}<p class="t-micro range-label">{activityRange}{activityRefresh.status === "stale" ? " · Last known" : ""}</p>{/if}
+        <p class="t-micro range-label">
+          {formatActivityPeriodLine({
+            windowLabel: todayActivity?.windowLabel ?? null,
+            activityRange,
+            activityKind,
+            stale: activityRefresh.status === "stale"
+          })}
+        </p>
       </div>
       <button type="button" class="btn-link day-boundary-toggle"
         aria-expanded={dayBoundaryExpanded} aria-controls="day-boundary-settings"
@@ -768,9 +785,19 @@
             <span class="num">{formatActivityDuration(todayActivity.longestActiveSeconds)}</span>
             <span class="t-micro">Longest activity stretch</span>
           </div>
+          <div
+            class="stat"
+            class:is-zero={todayActivity.deepBlockCount <= 0}
+            title={deepBlockCaption(
+              todayActivity.deepBlockCount,
+              todayActivity.deepBlockMinSeconds
+            )}
+          >
+            <span class="num">{todayActivity.deepBlockCount}</span>
+            <span class="t-micro">Stretches ≥{formatActivityDuration(todayActivity.deepBlockMinSeconds)}</span>
+          </div>
         </div>
 
-        <p class="t-micro stretch-note">{todayActivity.deepBlockCount} activity {todayActivity.deepBlockCount === 1 ? "stretch" : "stretches"} of {formatActivityDuration(todayActivity.deepBlockMinSeconds)} or more.</p>
         <ActivityStrip activity={todayActivity} endMs={activityEndMs} {dayStartHour}
           stale={activityRefresh.status === "stale"} {visible} {breakRefresh} />
 
@@ -1126,8 +1153,6 @@
   }
 
   .activity-stats {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    max-width: 40rem;
     margin-top: var(--s1);
   }
 
@@ -1157,7 +1182,7 @@
     font-weight: 400;
   }
 
-  .range-label, .stretch-note { color: var(--ink-2); }
+  .range-label { color: var(--ink-2); }
   .period-context { display: flex; flex-direction: column; gap: var(--s1); }
   .period-context .t-micro { font-size: 0.8125rem; }
   .day-boundary-toggle { align-self: start; font-size: 0.8125rem; }
@@ -1475,6 +1500,18 @@
     max-width: 65ch;
     margin: 9px 0;
     font-size: 0.75rem;
+  }
+
+  .startup-inline-error {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+  }
+
+  .startup-inline-error .form-error {
+    margin: 0;
   }
 
   .settings-confirmation {
