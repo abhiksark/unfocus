@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compile, type AST } from "svelte/compiler";
 import {
   historyActivationUsesKeyboard,
   historyActivityLevel,
@@ -911,3 +912,236 @@ function calendarDay(dateKey: string, activeMs: number, afkMs: number): HistoryC
     activityLevel: historyActivityLevel({ activeMs, afkMs })
   };
 }
+
+function staticAttribute(element: AST.RegularElement, name: string): string | null {
+  const attribute = element.attributes.find(
+    (candidate): candidate is AST.Attribute =>
+      candidate.type === "Attribute" && candidate.name === name
+  );
+  if (!attribute || attribute.value === true || !Array.isArray(attribute.value)) return null;
+  if (attribute.value.length !== 1 || attribute.value[0].type !== "Text") return null;
+  return attribute.value[0].data;
+}
+
+function hasAttribute(element: AST.RegularElement, name: string): boolean {
+  return element.attributes.some(
+    (candidate) => candidate.type === "Attribute" && candidate.name === name
+  );
+}
+
+describe("HistoryView decluttered copy and geometric SVGs", () => {
+  test("removes repeated filler and inline stat-hint blocks, preserves accessible stat labels, and replaces Unicode icons with SVGs", async () => {
+    const source = await Bun.file(new URL("./HistoryView.svelte", import.meta.url)).text();
+    const compiled = compile(source, {
+      filename: "src/lib/HistoryView.svelte",
+      generate: false,
+      modernAst: true
+    });
+    expect(compiled.warnings).toEqual([]);
+    expect(source).not.toMatch(/[◆←↗]/);
+    expect(source).not.toContain("Stored only on this device");
+    expect(source).not.toContain("Hover or focus an hour for exact activity.");
+    expect(source).not.toContain("stat-hint");
+    expect(source).toContain('title={stat.hint}');
+    expect(source).toContain('aria-label={`${stat.count} ${stat.label.toLowerCase()}. ${stat.hint}`}');
+    expect(source).toContain('id="history-hour-instructions"');
+    expect(source).toContain("<svg");
+    expect(source).toContain("Reading local activity…");
+    expect(source).toContain("History is unavailable right now.");
+    expect(source).toMatch(/\.hour-readout\s*\{[^}]*min-height:\s*20px;/);
+
+    let backArrowSvgPath = null as string | null;
+    let legendDiamondSvgPath = null as string | null;
+    let breakStatHasTitleAndAriaLabel = false;
+    let hourInstructionsPresent = false;
+    let hourReadoutHasNoElse = false;
+
+    function visit(value: unknown, ancestors: string[]) {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item, ancestors);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+
+      let nextAncestors = ancestors;
+      if ((value as { type?: string }).type === "RegularElement") {
+        const element = value as AST.RegularElement;
+        const id = staticAttribute(element, "id");
+        const classes = new Set(
+          (staticAttribute(element, "class") ?? "").split(/\s+/).filter(Boolean)
+        );
+        const tagKey = `${element.name}${id ? `#${id}` : ""}${classes.size ? `.${[...classes].join(".")}` : ""}`;
+
+        if (id === "history-hour-instructions" && classes.has("sr-only")) {
+          hourInstructionsPresent = true;
+        }
+
+        if (classes.has("hour-readout")) {
+          const ifBlock = element.fragment.nodes.find(
+            (node): node is AST.IfBlock => node.type === "IfBlock"
+          );
+          hourReadoutHasNoElse = Boolean(ifBlock && ifBlock.alternate === null);
+        }
+
+        if (classes.has("stat") && ancestors.some((key) => key.includes("break-stats"))) {
+          const childElements = element.fragment.nodes.filter(
+            (node): node is AST.RegularElement => node.type === "RegularElement"
+          );
+          const numSpan = childElements.find(
+            (child) => staticAttribute(child, "class") === "num"
+          );
+          breakStatHasTitleAndAriaLabel =
+            hasAttribute(element, "title") &&
+            staticAttribute(element, "title") === null &&
+            childElements.length === 2 &&
+            Boolean(
+              numSpan &&
+                hasAttribute(numSpan, "aria-label") &&
+                staticAttribute(numSpan, "aria-label") === null
+            );
+        }
+
+        if (element.name === "svg") {
+          expect(staticAttribute(element, "fill")).toBe("none");
+          expect(staticAttribute(element, "stroke")).toBe("currentColor");
+          expect(staticAttribute(element, "stroke-width")).toBe("1.5");
+          expect(staticAttribute(element, "stroke-linejoin")).toBe("round");
+          expect(staticAttribute(element, "aria-hidden")).toBe("true");
+          const pathNode = element.fragment.nodes.find(
+            (node): node is AST.RegularElement =>
+              node.type === "RegularElement" && node.name === "path"
+          );
+          const pathD = pathNode ? staticAttribute(pathNode, "d") : null;
+
+          if (ancestors.some((key) => key.includes("#history-back-button"))) {
+            expect(staticAttribute(element, "viewBox")).toBe("0 0 16 16");
+            expect(staticAttribute(element, "width")).toBe("14");
+            expect(staticAttribute(element, "height")).toBe("14");
+            expect(staticAttribute(element, "stroke-linecap")).toBe("round");
+            backArrowSvgPath = pathD;
+          } else if (ancestors.some((key) => key.includes("timeline-legend"))) {
+            expect(classes.has("break-symbol")).toBe(true);
+            expect(staticAttribute(element, "viewBox")).toBe("0 0 12 12");
+            expect(staticAttribute(element, "width")).toBe("10");
+            expect(staticAttribute(element, "height")).toBe("10");
+            legendDiamondSvgPath = pathD;
+          }
+        }
+
+        nextAncestors = [...ancestors, tagKey];
+      }
+
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        visit(child, nextAncestors);
+      }
+    }
+
+    visit(compiled.ast.fragment, []);
+
+    expect(backArrowSvgPath).toBe("M13 8H3M7 4L3 8L7 12");
+    expect(legendDiamondSvgPath).toBe("M6 1.75L10.25 6L6 10.25L1.75 6Z");
+    expect(breakStatHasTitleAndAriaLabel).toBe(true);
+    expect(hourInstructionsPresent).toBe(true);
+    expect(hourReadoutHasNoElse).toBe(true);
+  });
+
+  test("wraps #history-back-button label in <span>Dashboard</span> with underline affordance on .history-back span", async () => {
+    const source = await Bun.file(new URL("./HistoryView.svelte", import.meta.url)).text();
+    const compiled = compile(source, {
+      filename: "src/lib/HistoryView.svelte",
+      generate: false,
+      modernAst: true
+    });
+    expect(compiled.warnings).toEqual([]);
+
+    let backButtonDirectText = null as string | null;
+    let backButtonSpanText = null as string | null;
+    let backButtonElementChildren = [] as string[];
+
+    function visitTemplate(value: unknown) {
+      if (Array.isArray(value)) {
+        for (const item of value) visitTemplate(item);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+
+      if ((value as { type?: string }).type === "RegularElement") {
+        const element = value as AST.RegularElement;
+        if (staticAttribute(element, "id") === "history-back-button") {
+          backButtonDirectText = element.fragment.nodes
+            .filter((node): node is AST.Text => node.type === "Text")
+            .map((node) => node.data.trim())
+            .filter(Boolean)
+            .join(" ");
+          const childElements = element.fragment.nodes.filter(
+            (node): node is AST.RegularElement => node.type === "RegularElement"
+          );
+          backButtonElementChildren = childElements.map((child) => child.name);
+          const labelSpan = childElements.find((child) => child.name === "span");
+          if (labelSpan) {
+            backButtonSpanText = labelSpan.fragment.nodes
+              .filter((node): node is AST.Text => node.type === "Text")
+              .map((node) => node.data.trim())
+              .join("");
+          }
+        }
+      }
+
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        visitTemplate(child);
+      }
+    }
+
+    visitTemplate(compiled.ast.fragment);
+
+    expect(backButtonDirectText).toBe("");
+    expect(backButtonElementChildren).toEqual(["svg", "span"]);
+    expect(backButtonSpanText).toBe("Dashboard");
+
+    const rules = new Map<string, Record<string, string>>();
+    function visitCss(value: unknown) {
+      if (Array.isArray(value)) {
+        for (const item of value) visitCss(item);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+      const record = value as Record<string, unknown>;
+      if (record.type === "Rule") {
+        const prelude = record.prelude as { start?: number; end?: number } | undefined;
+        const block = record.block as { children?: Array<Record<string, unknown>> } | undefined;
+        if (typeof prelude?.start === "number" && typeof prelude?.end === "number") {
+          const selector = source.slice(prelude.start, prelude.end).replace(/\s+/g, " ").trim();
+          const declarations: Record<string, string> = rules.get(selector) ?? {};
+          for (const item of block?.children ?? []) {
+            if (
+              item.type === "Declaration" &&
+              typeof item.property === "string" &&
+              typeof item.value === "string"
+            ) {
+              declarations[item.property.trim()] = item.value.trim();
+            }
+          }
+          rules.set(selector, declarations);
+        }
+      }
+      for (const child of Object.values(record)) {
+        visitCss(child);
+      }
+    }
+
+    visitCss(compiled.ast.css);
+
+    expect(rules.get(".history-back span")).toEqual({
+      "text-decoration": "underline",
+      "text-decoration-color": "var(--line-2)",
+      "text-underline-offset": "4px"
+    });
+    expect(rules.get(".history-back svg")).toEqual({
+      "flex-shrink": "0"
+    });
+    expect(rules.get(".btn-text")?.["text-decoration"]).toBeUndefined();
+    expect(rules.get(".btn-text:hover") ?? rules.get(".history-back:hover")).toEqual({
+      color: "var(--ink)"
+    });
+  });
+});
