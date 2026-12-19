@@ -2,7 +2,7 @@
 name = "unfocus"
 version = "0.7.0"
 description = "Local-first break and reflection app"
-authors = ["Unfocus contributors <14940119+abhiksark@users.noreply.github.com>"]
+authors = ["Unfocus contributors <hello@abhik.ai>"]
 edition = "2021"
 license = "MIT"
 publish = false

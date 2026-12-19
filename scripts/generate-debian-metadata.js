@@ -8,7 +8,7 @@ import { semverToDebianVersion } from "./debian-package.js";
 import { extractReleaseNotes } from "./extract-release-notes.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const MAINTAINER = "Unfocus contributors <14940119+abhiksark@users.noreply.github.com>";
+const MAINTAINER = "Unfocus contributors <hello@abhik.ai>";
 
 export function renderDebianChangelog(changelog, version) {
   extractReleaseNotes(changelog, `v${version}`);
