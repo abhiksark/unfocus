@@ -7,6 +7,23 @@ released versions link to their GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- The pre-break cue on Ubuntu X11 and macOS Preview now has a `+5` control that
+  moves the upcoming break five minutes later. It can be used again on the moved
+  break. With breaks synced across devices, only that break leaves the shared
+  schedule.
+- Your day and History now record breaks you skipped, moved later, or ended
+  early, stored only on this device. The dashboard shows each one only after it
+  has happened. Unfocus 0.7.0 and earlier cannot read a break history written by
+  this version.
+
+### Fixed
+
+- Typing carried into a break no longer dismisses it. Space and Escape are
+  ignored for the first 1.5 seconds after the break takes keyboard focus; the
+  **End break** button works immediately.
+
 ## [0.7.0] - 2026-09-15
 
 macOS remains Preview; Windows remains experimental and unsigned.

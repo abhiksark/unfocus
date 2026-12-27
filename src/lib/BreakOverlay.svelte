@@ -20,7 +20,7 @@
     breakScenePhase
   } from "#lib/break-scene.ts";
   import { formatBreakReturnLine, readWindowBreakReturnAnchor } from "#lib/focus-switches.ts";
-  import { isOverlayDismissShortcut } from "#lib/overlay-shortcut.ts";
+  import { createOverlayKeyGrace, isOverlayDismissShortcut } from "#lib/overlay-shortcut.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -68,6 +68,7 @@
   let syncError = $state<string | null>(null);
   let returnLine = $state<string | null>(null);
   let recoveryTimer: number | undefined;
+  const keyGrace = createOverlayKeyGrace();
   let artworkElement: HTMLImageElement;
 
   let durationMs = $derived(Math.max(1_000, durationSeconds * 1_000));
@@ -127,6 +128,7 @@
   function handleKeydown(event: KeyboardEvent) {
     if (!isOverlayDismissShortcut(event)) return;
     event.preventDefault();
+    if (!keyGrace.accepts(performance.now())) return;
     void closePreview();
   }
 
@@ -163,6 +165,7 @@
     const tick = () => {
       monotonicNowMs = performance.now();
       wallNowMs = Date.now();
+      if (document.hasFocus()) keyGrace.focused(monotonicNowMs);
       timer = window.setTimeout(tick, 250);
     };
 
@@ -217,7 +220,7 @@
   });
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydown={handleKeydown} onfocus={() => keyGrace.focused(performance.now())} />
 
 <main
   class="break-overlay"

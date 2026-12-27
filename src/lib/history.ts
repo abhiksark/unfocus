@@ -264,10 +264,16 @@ const EMPTY_BREAK_SUMMARY: BreakSummary = {
   naturalIdle: 0,
   fullscreenSuppress: 0,
   manualTakeBreak: 0,
+  scheduledSkipped: 0,
+  scheduledPostponed: 0,
+  endedEarly: 0,
   weekScheduledShown: 0,
   weekNaturalIdle: 0,
   weekFullscreenSuppress: 0,
-  weekManualTakeBreak: 0
+  weekManualTakeBreak: 0,
+  weekScheduledSkipped: 0,
+  weekScheduledPostponed: 0,
+  weekEndedEarly: 0
 };
 
 const BREAK_COUNT_TEMPLATE = breakOutcomeStats(EMPTY_BREAK_SUMMARY).map(({ kind, label }) => ({

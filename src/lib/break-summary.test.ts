@@ -6,6 +6,7 @@ import {
   breakRefreshCaption,
   breakStaleCaption,
   breakSummaryCaption,
+  dashboardBreakStats,
   isBreakDayEmpty,
   weekBreakCaption,
   type BreakSummary
@@ -19,10 +20,16 @@ function sample(partial: Partial<BreakSummary> = {}): BreakSummary {
     naturalIdle: 0,
     fullscreenSuppress: 0,
     manualTakeBreak: 0,
+    scheduledSkipped: 0,
+    scheduledPostponed: 0,
+    endedEarly: 0,
     weekScheduledShown: 0,
     weekNaturalIdle: 0,
     weekFullscreenSuppress: 0,
     weekManualTakeBreak: 0,
+    weekScheduledSkipped: 0,
+    weekScheduledPostponed: 0,
+    weekEndedEarly: 0,
     ...partial
   };
 }
@@ -54,6 +61,32 @@ describe("break summary presentation", () => {
     expect(breakSummaryCaption(summary)).not.toMatch(/\d+ rests? shown/);
   });
 
+  test("shows choices about a break only once one was made", () => {
+    const labels = (summary: BreakSummary) =>
+      dashboardBreakStats(summary).map((stat) => stat.label);
+    const outcomes = ["Scheduled", "Idle at break time", "Started by you", "Held for fullscreen"];
+    expect(labels(sample())).toEqual(outcomes);
+    expect(labels(sample({ scheduledSkipped: 1, endedEarly: 2 }))).toEqual([
+      ...outcomes,
+      "Skipped",
+      "Ended early"
+    ]);
+    expect(isBreakDayEmpty(sample({ scheduledSkipped: 1 }))).toBe(false);
+  });
+
+  test("counts each break once in the week even when it was moved and ended early", () => {
+    expect(
+      weekBreakCaption(
+        sample({
+          weekScheduledShown: 1,
+          weekScheduledPostponed: 1,
+          weekEndedEarly: 1,
+          weekScheduledSkipped: 1
+        })
+      )
+    ).toBe("2 outcomes in the last seven days.");
+  });
+
   test("exposes stable stats with calm hints", () => {
     const stats = breakOutcomeStats(
       sample({ scheduledShown: 2, naturalIdle: 0, manualTakeBreak: 1, fullscreenSuppress: 0 })
@@ -62,7 +95,10 @@ describe("break summary presentation", () => {
       "Scheduled",
       "Idle at break time",
       "Started by you",
-      "Held for fullscreen"
+      "Held for fullscreen",
+      "Skipped",
+      "Moved later",
+      "Ended early"
     ]);
     expect(stats.find((stat) => stat.kind === "scheduledShown")?.count).toBe(2);
     expect(stats.find((stat) => stat.kind === "naturalIdle")?.count).toBe(0);

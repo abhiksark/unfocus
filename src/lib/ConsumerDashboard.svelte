@@ -36,7 +36,7 @@
     type StorageLoadHealth
   } from "#lib/storage-health.ts";
   import {
-    breakOutcomeStats,
+    dashboardBreakStats,
     breakRefreshCaption,
     isBreakDayEmpty,
     weekBreakCaption,
@@ -342,7 +342,7 @@
   const activityStarting = $derived(
     todayActivity ? isActivityWindowStarting(todayActivity) : false
   );
-  const breakStats = $derived(breakSummary ? breakOutcomeStats(breakSummary) : []);
+  const breakStats = $derived(breakSummary ? dashboardBreakStats(breakSummary) : []);
   const breakDayEmpty = $derived(breakSummary ? isBreakDayEmpty(breakSummary) : false);
   const breakCaption = $derived(breakRefreshCaption(breakRefresh));
   const weekCaption = $derived.by(() => {
@@ -571,7 +571,8 @@
               </label>
               <p id="consumer-cue-help" class="t-micro">
                 Briefly appears one minute before a scheduled break, then returns for the
-                final ten seconds. It never takes focus.
+                final ten seconds. Skip the break or move it five minutes later from there. It
+                never takes focus.
               </p>
             </div>
           {/if}
@@ -1196,7 +1197,7 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     width: 100%;
     max-width: 50rem;
-    gap: 2px var(--s6);
+    gap: 20px var(--s6);
   }
 
   .activity-stats {

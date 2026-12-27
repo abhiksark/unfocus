@@ -69,7 +69,8 @@ as `export let` or `$:` reactive statements.
   has fresh data. Fence late responses on view changes and unmount. Markers
   describe recorded outcomes, not completed rest or the earlier pre-break cue.
 - `break-summary.ts` formats calm counts from `get_break_summary`. Day captions
-  must not re-list the grid counts; mute zeros in the break grid and never
+  must not re-list the grid counts; mute zeros in the break grid, show
+  skipped, moved, and ended-early counts only once they occur, and never
   penalize taking or skipping breaks with competitive framing.
 - `history.ts` owns the main-window History shape: three 30-day native query
   partitions materialized as one Monday-aligned 90-day activity calendar, plus
@@ -122,7 +123,9 @@ as `export let` or `$:` reactive statements.
   on the active display, with curved shoulders inside native transparent margins
   and a compact top-center pill fallback. An empty mint ring drains against the
   deadline beside soft-white, tabular system-font timing and a 27×30-point skip
-  target. Only this target accepts pointer events after expansion. A successful
+  target; a matching `+5` postpone target sits at the outer edge of the other
+  wing. Only these targets accept pointer events after expansion, and their
+  geometry must match `pre_break_cue/interaction.rs`. A successful
   skip confirms for 450 ms and retracts for 350 ms; a failed request never claims
   success. Preview skips only dismiss that preview; scheduled skips preserve
   the following break deadline. Qualified
@@ -133,6 +136,9 @@ as `export let` or `$:` reactive statements.
   not change reminder timing, probe behavior, overlays, settings, or
   reflection data. A scheduled cue preempts a preview; an active overlay
   prevents a preview from starting.
+- `BreakOverlay` ignores Space and Escape for 1.5 seconds after it first gains
+  keyboard focus, so typing meant for another app cannot end a break. Never gate
+  the End break button on that grace.
 - Overlay events carry a `runId`; filter on it in every handler.
 - An untargeted `listen()` receives events from every run. Pass the current
   window label as `target` so the Rust side can scope delivery.

@@ -45,6 +45,12 @@ impl OverlayRunLifecycle {
             .map_or(close_at, |retry_at| retry_at.max(close_at))
     }
 
+    /// True while the break is still counting down, so closing it now ends it
+    /// early rather than clearing an already finished screen.
+    pub(super) fn dismissal_is_early(&self, now: Instant) -> bool {
+        self.dismiss_at.is_none() && !self.completed && now < self.completes_at
+    }
+
     pub(super) fn begin_dismiss(&mut self, now: Instant) -> bool {
         let emit_closing = !self.closing_emitted;
         self.closing_emitted = true;

@@ -565,7 +565,7 @@ fn authorize_skip_cue_caller(label: &str) -> Result<ParsedCueLabel, String> {
     let parsed = parse_cue_label(label)
         .ok_or("this command is only available to a valid pre-break cue window")?;
     if parsed.mode == CueMode::Drift {
-        return Err("drift whispers cannot skip breaks".into());
+        return Err("drift whispers cannot change breaks".into());
     }
     Ok(parsed)
 }
@@ -601,6 +601,20 @@ pub(crate) async fn prepare_pre_break_cue(window: WebviewWindow) -> Result<CueLa
 
 #[tauri::command]
 pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), String> {
+    answer_pre_break_cue(window, ReminderAction::SkipCue).await
+}
+
+#[tauri::command]
+pub(crate) async fn postpone_pre_break_cue(window: WebviewWindow) -> Result<(), String> {
+    answer_pre_break_cue(window, ReminderAction::PostponeCue).await
+}
+
+/// Apply the user's answer to the cue that asked. A preview has no break behind
+/// it, so either answer only dismisses that preview.
+async fn answer_pre_break_cue(
+    window: WebviewWindow,
+    action: fn(u64) -> ReminderAction,
+) -> Result<(), String> {
     let parsed = authorize_skip_cue_caller(window.label())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -633,9 +647,9 @@ pub(crate) async fn skip_pre_break_cue(window: WebviewWindow) -> Result<(), Stri
     }
     let control = window.state::<ReminderControl>().inner().clone();
     let run_id = parsed.run_id;
-    tauri::async_runtime::spawn_blocking(move || control.request(ReminderAction::SkipCue(run_id)))
+    tauri::async_runtime::spawn_blocking(move || control.request(action(run_id)))
         .await
-        .map_err(|error| format!("cue skip task failed: {error}"))??;
+        .map_err(|error| format!("cue action task failed: {error}"))??;
     Ok(())
 }
 

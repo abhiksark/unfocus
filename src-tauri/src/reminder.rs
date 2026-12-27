@@ -56,6 +56,8 @@ const MIN_WORK_MINUTES: u64 = 1;
 const MAX_WORK_MINUTES: u64 = 120;
 pub(crate) const PAUSE_DURATION_MINUTES: u64 = 30;
 const PAUSE_DURATION: Duration = Duration::from_secs(PAUSE_DURATION_MINUTES * 60);
+/// How far the pre-break cue's postpone action moves the upcoming break.
+const POSTPONE_DURATION: Duration = Duration::from_secs(5 * 60);
 const REMINDER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How far the wall clock and the injected monotonic clock may drift between
 /// scheduler iterations before it counts as a discontinuity rather than
@@ -839,6 +841,7 @@ pub(crate) enum ReminderAction {
     Resume,
     TakeBreakNow,
     SkipCue(u64),
+    PostponeCue(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1087,7 +1090,9 @@ impl ReminderControl {
         let available = match action {
             ReminderAction::Pause => snapshot.phase == TrayPhase::Working,
             ReminderAction::Resume => snapshot.phase == TrayPhase::Paused,
-            ReminderAction::TakeBreakNow | ReminderAction::SkipCue(_) => {
+            ReminderAction::TakeBreakNow
+            | ReminderAction::SkipCue(_)
+            | ReminderAction::PostponeCue(_) => {
                 snapshot.phase == TrayPhase::Working && !snapshot.overlay_active
             }
         };
@@ -1440,14 +1445,35 @@ impl ReminderTimer {
         true
     }
 
-    fn skip_upcoming(&mut self, revision: u64, now: Duration, wall_now: SystemTime) -> bool {
-        if self.phase != ReminderPhase::Working || self.state_revision != revision {
+    /// True while the cue for this exact cycle may still change its break.
+    fn cue_can_change_break(&self, revision: u64, now: Duration, wall_now: SystemTime) -> bool {
+        self.phase == ReminderPhase::Working
+            && self.state_revision == revision
+            && self
+                .tray_snapshot(now, wall_now, 0, false)
+                .remaining_milliseconds
+                .is_some_and(|ms| (1..=CUE_LEAD_MILLISECONDS).contains(&ms))
+    }
+
+    /// Move only the upcoming break later. In sync mode this one break leaves
+    /// the shared grid; the next Working phase or skip rejoins it.
+    fn postpone_upcoming(&mut self, revision: u64, now: Duration, wall_now: SystemTime) -> bool {
+        if !self.cue_can_change_break(revision, now, wall_now) {
             return false;
         }
-        let remaining = self
-            .tray_snapshot(now, wall_now, 0, false)
-            .remaining_milliseconds;
-        if !remaining.is_some_and(|ms| (1..=CUE_LEAD_MILLISECONDS).contains(&ms)) {
+        self.work_deadline = match self.work_deadline {
+            WorkDeadline::Relative => WorkDeadline::Monotonic(
+                self.phase_started_at + self.settings.work_interval() + POSTPONE_DURATION,
+            ),
+            WorkDeadline::Monotonic(due) => WorkDeadline::Monotonic(due + POSTPONE_DURATION),
+            WorkDeadline::Wall(due) => WorkDeadline::Wall(due + POSTPONE_DURATION),
+        };
+        self.state_revision = self.state_revision.wrapping_add(1);
+        true
+    }
+
+    fn skip_upcoming(&mut self, revision: u64, now: Duration, wall_now: SystemTime) -> bool {
+        if !self.cue_can_change_break(revision, now, wall_now) {
             return false;
         }
         // Preserve the next scheduled start, including the skipped break's duration
@@ -1459,7 +1485,15 @@ impl ReminderTimer {
             WorkDeadline::Monotonic(due) => {
                 WorkDeadline::Monotonic(due + self.settings.work_interval() + self.break_duration())
             }
-            WorkDeadline::Wall(due) => WorkDeadline::Wall(due + self.settings.work_interval()),
+            // The next grid point, not `due + interval`: a postponed break is
+            // off the grid and its skip must not carry that offset forward.
+            WorkDeadline::Wall(due) => {
+                WorkDeadline::Wall(system_time_from_unix_seconds(schedule::next_grid(
+                    unix_seconds(due),
+                    self.settings.work_interval().as_secs() as i64,
+                    self.settings.sync_offset().unwrap_or_default(),
+                )))
+            }
         };
         self.state_revision = self.state_revision.wrapping_add(1);
         true
@@ -1663,7 +1697,7 @@ fn execute_reminder_action(
     app: &AppHandle,
     overlay_controller: &OverlayController,
     break_ledger: &BreakLedgerHandle,
-) -> Result<(), String> {
+) -> Result<Option<ReminderSettings>, String> {
     match action {
         ReminderAction::Pause if timer.phase == ReminderPhase::Working => {
             start_bounded_pause(timer, now, || settings_manager.pause_for(PAUSE_DURATION))?;
@@ -1673,6 +1707,7 @@ fn execute_reminder_action(
         }
         ReminderAction::TakeBreakNow if timer.phase == ReminderPhase::Working => {
             let settings = timer.settings;
+            overlay_controller.take_ended_early();
             start_manual_break(timer, now, |break_duration| {
                 show_overlay_if_idle(app, overlay_controller, break_duration.as_secs()).map(|_| ())
             })?;
@@ -1684,16 +1719,17 @@ fn execute_reminder_action(
                     settings.break_seconds,
                     epoch_ms(SystemTime::now()),
                 );
+                return Ok(Some(settings));
             }
         }
-        ReminderAction::SkipCue(_) => {
-            return Err("cue skip requires scheduler authorization".into())
+        ReminderAction::SkipCue(_) | ReminderAction::PostponeCue(_) => {
+            return Err("cue actions require scheduler authorization".into())
         }
         ReminderAction::Pause | ReminderAction::Resume | ReminderAction::TakeBreakNow => {
             // Stale and repeated native events are explicit idempotent no-ops.
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn start_bounded_pause(
@@ -1826,10 +1862,41 @@ struct ReminderScheduler {
     control_connected: bool,
     last_sample: Option<(SystemTime, Duration)>,
     pre_break_cue: PreBreakCue,
+    /// Settings of the break now on screen, until it closes.
+    open_break: Option<ReminderSettings>,
     #[cfg(target_os = "macos")]
     manual_preparation: ManualPreparation,
     #[cfg(target_os = "macos")]
     preparation_request_valid: Option<Arc<AtomicBool>>,
+}
+
+/// The user's answer to a scheduled pre-break cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CueAnswer {
+    Skip,
+    Postpone,
+}
+
+impl CueAnswer {
+    fn apply(
+        self,
+        timer: &mut ReminderTimer,
+        revision: u64,
+        now: Duration,
+        wall_now: SystemTime,
+    ) -> bool {
+        match self {
+            Self::Skip => timer.skip_upcoming(revision, now, wall_now),
+            Self::Postpone => timer.postpone_upcoming(revision, now, wall_now),
+        }
+    }
+
+    fn outcome(self) -> BreakEventKind {
+        match self {
+            Self::Skip => BreakEventKind::ScheduledSkipped,
+            Self::Postpone => BreakEventKind::ScheduledPostponed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1956,6 +2023,7 @@ impl ReminderScheduler {
             started_at,
             runtime,
             control_connected: true,
+            open_break: None,
             #[cfg(target_os = "macos")]
             manual_preparation: ManualPreparation::default(),
             #[cfg(target_os = "macos")]
@@ -1994,6 +2062,7 @@ impl ReminderScheduler {
             self.pre_break_cue
                 .cancel(&self.context.app, "reminder action requested");
         }
+        self.record_early_end();
         let action_result = self.execute_request(request.as_ref(), now, wall_now);
         self.handle_transition(now, wall_now);
         #[cfg(target_os = "macos")]
@@ -2117,10 +2186,14 @@ impl ReminderScheduler {
         };
         match request.command.clone() {
             ReminderControlCommand::Action(action) => {
-                let result = if let ReminderAction::SkipCue(run_id) = action {
-                    self.skip_cue(run_id, now, wall_now)
-                } else {
-                    execute_reminder_action(
+                let result = match action {
+                    ReminderAction::SkipCue(run_id) => {
+                        self.answer_cue(run_id, CueAnswer::Skip, now, wall_now)
+                    }
+                    ReminderAction::PostponeCue(run_id) => {
+                        self.answer_cue(run_id, CueAnswer::Postpone, now, wall_now)
+                    }
+                    _ => execute_reminder_action(
                         action,
                         now,
                         wall_now,
@@ -2130,6 +2203,7 @@ impl ReminderScheduler {
                         &self.context.overlay_controller,
                         &self.context.break_ledger,
                     )
+                    .map(|started| self.open_break = started.or(self.open_break)),
                 };
                 match &result {
                     Ok(()) => self.context.action_health.clear(request.attempt_id),
@@ -2168,7 +2242,39 @@ impl ReminderScheduler {
         }
     }
 
-    fn skip_cue(&mut self, run_id: u64, now: Duration, wall_now: SystemTime) -> Result<(), String> {
+    /// Note a break the user closed before its time elapsed. Observe-only: the
+    /// timer keeps its own Break phase whatever happens to the overlay.
+    fn record_early_end(&mut self) {
+        let Some(settings) = self.open_break else {
+            return;
+        };
+        // Read occupancy first: the worker notes an early end before it closes
+        // the run, so an inactive surface with no note finished normally.
+        let still_open = self.context.overlay_controller.has_active_run();
+        if self.context.overlay_controller.take_ended_early() {
+            self.open_break = None;
+            self.record_outcome(BreakEventKind::EndedEarly, settings);
+        } else if !still_open {
+            self.open_break = None;
+        }
+    }
+
+    fn record_outcome(&self, kind: BreakEventKind, settings: ReminderSettings) {
+        self.context.break_ledger.record(
+            kind,
+            settings.work_minutes,
+            settings.break_seconds,
+            epoch_ms(SystemTime::now()),
+        );
+    }
+
+    fn answer_cue(
+        &mut self,
+        run_id: u64,
+        answer: CueAnswer,
+        now: Duration,
+        wall_now: SystemTime,
+    ) -> Result<(), String> {
         let revision = self
             .pre_break_cue
             .skippable_revision(run_id)
@@ -2179,11 +2285,13 @@ impl ReminderScheduler {
             );
         };
         if self.context.overlay_controller.has_active_run()
-            || !timer.skip_upcoming(revision, now, wall_now)
+            || !answer.apply(timer, revision, now, wall_now)
         {
-            return Err("this break can no longer be skipped".into());
+            return Err("this break can no longer be changed".into());
         }
+        let settings = timer.settings;
         self.pre_break_cue.finish_skip(&self.context.app);
+        self.record_outcome(answer.outcome(), settings);
         Ok(())
     }
 
@@ -2217,6 +2325,7 @@ impl ReminderScheduler {
         };
         self.pre_break_cue.cancel_preview(&self.context.app);
         let settings = timer.settings;
+        self.context.overlay_controller.take_ended_early();
         let presentation = hold_scheduled_cue_until_presented(
             || {
                 present_scheduled_break(
@@ -2240,16 +2349,12 @@ impl ReminderScheduler {
             BreakPresentation::NaturalIdle => BreakEventKind::NaturalIdle,
             BreakPresentation::SuppressFullscreen => BreakEventKind::FullscreenSuppress,
         };
-        self.context.break_ledger.record(
-            kind,
-            settings.work_minutes,
-            settings.break_seconds,
-            epoch_ms(SystemTime::now()),
-        );
         if presentation == BreakPresentation::NaturalIdle {
             let credited = timer.credit_natural_break(now, wall_now);
             debug_assert!(credited);
         }
+        self.open_break = (presentation == BreakPresentation::Show).then_some(settings);
+        self.record_outcome(kind, settings);
     }
 
     #[cfg(target_os = "macos")]
@@ -2290,7 +2395,10 @@ impl ReminderScheduler {
                     .fetch_add(1, Ordering::Relaxed)
                     .wrapping_add(1);
                 match result {
-                    Ok(()) => self.context.action_health.clear(attempt_id),
+                    Ok(started) => {
+                        self.open_break = started.or(self.open_break);
+                        self.context.action_health.clear(attempt_id);
+                    }
                     Err(error) => self.context.action_health.record_failure(attempt_id, error),
                 }
             }
@@ -2647,6 +2755,78 @@ mod tests {
                 UNIX_EPOCH + Duration::from_secs(2400)
             ),
             Some(ReminderTransition::StartBreak)
+        );
+    }
+
+    #[test]
+    fn postpone_moves_only_the_upcoming_break_and_can_repeat_or_skip() {
+        let mut timer = ReminderTimer::with_defaults(Duration::ZERO);
+        assert!(timer.postpone_upcoming(0, Duration::from_secs(1192), UNIX_EPOCH));
+        assert_eq!(
+            timer.work_deadline,
+            WorkDeadline::Monotonic(Duration::from_secs(1500))
+        );
+        assert!(!timer.postpone_upcoming(0, Duration::from_secs(1192), UNIX_EPOCH));
+        assert_eq!(timer.tick(Duration::from_secs(1499), UNIX_EPOCH), None);
+
+        assert!(timer.postpone_upcoming(1, Duration::from_secs(1490), UNIX_EPOCH));
+        assert_eq!(
+            timer.tick(Duration::from_secs(1800), UNIX_EPOCH),
+            Some(ReminderTransition::StartBreak)
+        );
+        timer.tick(Duration::from_secs(1820), UNIX_EPOCH);
+        // The following cycle is a normal full interval.
+        assert_eq!(timer.work_deadline, WorkDeadline::Relative);
+    }
+
+    #[test]
+    fn postpone_rejects_outside_lead_paused_and_stale_cycles() {
+        for seconds in [0, 1139, 1200, 1201] {
+            let mut timer = ReminderTimer::with_defaults(Duration::ZERO);
+            assert!(!timer.postpone_upcoming(0, Duration::from_secs(seconds), UNIX_EPOCH));
+            assert_eq!(timer.work_deadline, WorkDeadline::Relative);
+            assert_eq!(timer.state_revision, 0);
+        }
+        let mut timer = ReminderTimer::with_defaults(Duration::ZERO);
+        assert!(!timer.postpone_upcoming(9, Duration::from_secs(1190), UNIX_EPOCH));
+        timer.pause(Duration::from_secs(1190));
+        assert!(!timer.postpone_upcoming(
+            timer.state_revision,
+            Duration::from_secs(1191),
+            UNIX_EPOCH
+        ));
+    }
+
+    #[test]
+    fn a_postponed_synced_break_rejoins_the_grid_after_a_break_or_a_skip() {
+        let synced = ReminderSettings::try_new(20, 20, true, 0).unwrap();
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let postponed = || {
+            let mut timer = ReminderTimer::new(Duration::ZERO, synced, UNIX_EPOCH);
+            assert!(timer.postpone_upcoming(0, Duration::from_secs(1190), at(1190)));
+            assert_eq!(timer.work_deadline, WorkDeadline::Wall(at(1500)));
+            timer
+        };
+
+        let mut taken = postponed();
+        assert_eq!(
+            taken.tick(Duration::from_secs(1500), at(1500)),
+            Some(ReminderTransition::StartBreak)
+        );
+        taken.tick(Duration::from_secs(1520), at(1520));
+        assert_eq!(taken.work_deadline, WorkDeadline::Wall(at(2400)));
+
+        let mut skipped = postponed();
+        assert!(skipped.skip_upcoming(1, Duration::from_secs(1490), at(1490)));
+        assert_eq!(skipped.work_deadline, WorkDeadline::Wall(at(2400)));
+    }
+
+    #[test]
+    fn cue_answers_map_to_their_own_recorded_outcome() {
+        assert_eq!(CueAnswer::Skip.outcome(), BreakEventKind::ScheduledSkipped);
+        assert_eq!(
+            CueAnswer::Postpone.outcome(),
+            BreakEventKind::ScheduledPostponed
         );
     }
 
@@ -3996,6 +4176,7 @@ mod tests {
         assert!(control.dispatch(ReminderAction::TakeBreakNow).is_err());
         assert!(control.dispatch(ReminderAction::SkipCue(7)).is_err());
         assert!(control.request(ReminderAction::SkipCue(7)).is_err());
+        assert!(control.request(ReminderAction::PostponeCue(7)).is_err());
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)

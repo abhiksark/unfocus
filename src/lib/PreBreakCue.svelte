@@ -45,11 +45,21 @@
   let skipError = $state<string | null>(null);
   let skipped = $derived(skipState === "skipped" || skipState === "retracting");
   let nativeVisible = $derived(skipped || presentation.visible);
+  let answer = $state<"skip" | "postpone">("skip");
   const skipController = createCueSkipController({
-    request: () => invoke("skip_pre_break_cue"),
+    request: () =>
+      invoke(answer === "skip" ? "skip_pre_break_cue" : "postpone_pre_break_cue"),
     changed: (state) => { skipState = state; skipError = null; },
-    failed: (error) => { skipError = String(error); console.error("Could not skip this break", error); }
+    failed: (error) => { skipError = String(error); console.error("Could not change this break", error); }
   });
+  // One answer per cue: keep the first while its request is in flight.
+  function answerCue(next: typeof answer) {
+    if (skipState !== "idle") return;
+    answer = next;
+    void skipController.skip();
+  }
+  let skipFailed = $derived(skipError !== null && answer === "skip");
+  let postponeFailed = $derived(skipError !== null && answer === "postpone");
   let ringProgress = $derived(preBreakCueRingProgress(remainingMs, mode));
 
   let layout = $state<PreBreakCueLayout | null>(null);
@@ -118,9 +128,9 @@
         >
           {#key `${layoutRevision}-${presentation.stage === "heads-up" ? "heads-up" : "final"}`}
             <div class="notch-shape" class:heads-up={presentation.stage === "heads-up"}>
-              <span class="notch-ring" aria-hidden="true">
+              <span class="notch-ring">
                 {#if mode === "drift"}
-                  <span class="drift-status">
+                  <span class="drift-status" aria-hidden="true">
                     <svg class="drift-arc" viewBox="0 0 24 24">
                       <path d="M8.5 5 4 9.5 8.5 14"></path>
                       <path d="M4.5 9.5h9a5.5 5.5 0 0 1 0 11H10"></path>
@@ -128,12 +138,15 @@
                     <span class="drift-minutes" data-type-role="native-countdown">{driftMinutes}<span class="notch-unit">m</span></span>
                   </span>
                 {:else if skipped}
-                  <svg class="skip-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"></path></svg>
+                  <svg class="skip-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"></path></svg>
                 {:else}
-                <svg viewBox="0 0 24 24">
-                  <circle class="ring-track" cx="12" cy="12" r="10"></circle>
-                  <circle class="ring-progress" cx="12" cy="12" r="10" pathLength="100" style:stroke-dashoffset={100 * (1 - ringProgress)}></circle>
-                </svg>
+                <button type="button" class="cue-button postpone-button" aria-label={postponeFailed ? "Retry moving this break five minutes later" : "Move this break five minutes later"} title={postponeFailed ? `Could not move: ${skipError}` : "Take this break in 5 minutes"} disabled={!skipAvailable} onclick={() => answerCue("postpone")}>+5</button>
+                <span class="ring-box">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle class="ring-track" cx="12" cy="12" r="10"></circle>
+                    <circle class="ring-progress" cx="12" cy="12" r="10" pathLength="100" style:stroke-dashoffset={100 * (1 - ringProgress)}></circle>
+                  </svg>
+                </span>
                 {/if}
               </span>
               <span class="camera-gap" aria-hidden="true"></span>
@@ -141,10 +154,10 @@
                 {#if mode === "drift"}
                   <span class="drift-target" title={driftTargetLabel}>{driftTargetLabel}</span>
                 {:else if skipped}
-                  <span class="skip-confirmation" role="status">Skipped</span>
+                  <span class="skip-confirmation" role="status">{answer === "skip" ? "Skipped" : "In 5 min"}</span>
                 {:else}
                   <span class="notch-seconds" data-type-role="native-countdown">{presentation.stage === "heads-up" ? 1 : view.countdown ?? 1}<span class="notch-unit">{presentation.stage === "heads-up" ? "m" : "s"}</span></span>
-                  <button type="button" class="skip-button" aria-label={skipError ? "Retry skip this break" : "Skip this break"} title={skipError ? `Could not skip: ${skipError}` : "Skip this break"} disabled={!skipAvailable} onclick={() => skipController.skip()}>
+                  <button type="button" class="cue-button" aria-label={skipFailed ? "Retry skip this break" : "Skip this break"} title={skipFailed ? `Could not skip: ${skipError}` : "Skip this break"} disabled={!skipAvailable} onclick={() => answerCue("skip")}>
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 4 10 8-10 8zM19 4v16"></path></svg>
                   </button>
                 {/if}
@@ -238,7 +251,16 @@
     min-width: 0;
   }
 
-  .notch-ring { left: 0; }
+  .notch-ring { left: 0; padding: 0 3px; }
+
+  /* Mirrors the timing width, so both targets sit at their wing's outer edge.
+     Keep in step with the native hit test in pre_break_cue/interaction.rs. */
+  .ring-box {
+    display: grid;
+    place-items: center;
+    width: 31px;
+    flex: 0 0 31px;
+  }
 
   .notch-ring svg {
     width: 24px;
@@ -271,7 +293,7 @@
 
   .notch-unit { color: var(--ink-2); font-size: 12px; font-weight: 400; }
 
-  .skip-button {
+  .cue-button {
     display: grid;
     place-items: center;
     width: 27px;
@@ -286,11 +308,12 @@
     cursor: pointer;
     transition: color 120ms ease, background 120ms ease, transform 90ms ease;
   }
-  .skip-button:disabled { pointer-events: none; cursor: default; }
-  .skip-button:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, #000); }
-  .skip-button:active:not(:disabled) { transform: scale(0.92); background: color-mix(in srgb, var(--accent) 28%, #000); }
-  .skip-button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
-  .skip-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .postpone-button { font-family: var(--sans); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1; }
+  .cue-button:disabled { pointer-events: none; cursor: default; }
+  .cue-button:hover:not(:disabled) { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, #000); }
+  .cue-button:active:not(:disabled) { transform: scale(0.92); background: color-mix(in srgb, var(--accent) 28%, #000); }
+  .cue-button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+  .cue-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .notch-ring .skip-check { width: 17px; height: 17px; transform: none; stroke: var(--accent); }
   .skip-confirmation { color: var(--accent); font-size: 12px; font-weight: 400; }
   .skipped:not(.retracting) .notch-shape { animation: none; }
@@ -372,7 +395,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .ring-progress { transition: none; }
-    .skip-button:active:not(:disabled) { transform: none; }
+    .cue-button:active:not(:disabled) { transform: none; }
     .notch-shape,
     .notch-shape.heads-up {
       animation: cue-content-arrive 120ms linear both;

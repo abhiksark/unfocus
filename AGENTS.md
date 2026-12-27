@@ -104,8 +104,9 @@ plans/            Local working notes only (gitignored; not tracked docs)
   decodes; valid cue labels can call `prepare_pre_break_cue` for native notch layout and
   `set_pre_break_cue_visibility` to make the
   native window follow the heads-up, quiet, countdown, and handoff stages.
-  On macOS, `set_pre_break_cue_interactive` enables only the compact skip target;
-  `skip_pre_break_cue` skips the current scheduled break or dismisses its preview.
+  On macOS, `set_pre_break_cue_interactive` enables only the compact postpone and skip targets;
+  `skip_pre_break_cue` skips the current scheduled break or dismisses its preview;
+  `postpone_pre_break_cue` moves it five minutes later or dismisses its preview.
   Overlay windows only get the minimal event/window permissions in
   `capabilities/overlay.json`; cue windows have no capability permissions.
 - `open_author_website` hands a hard-coded address to the desktop's default

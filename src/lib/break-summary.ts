@@ -11,17 +11,26 @@ export type BreakSummary = {
   naturalIdle: number;
   fullscreenSuppress: number;
   manualTakeBreak: number;
+  scheduledSkipped: number;
+  scheduledPostponed: number;
+  endedEarly: number;
   weekScheduledShown: number;
   weekNaturalIdle: number;
   weekFullscreenSuppress: number;
   weekManualTakeBreak: number;
+  weekScheduledSkipped: number;
+  weekScheduledPostponed: number;
+  weekEndedEarly: number;
 };
 
 export type BreakOutcomeKind =
   | "scheduledShown"
   | "naturalIdle"
   | "manualTakeBreak"
-  | "fullscreenSuppress";
+  | "fullscreenSuppress"
+  | "scheduledSkipped"
+  | "scheduledPostponed"
+  | "endedEarly";
 
 export type BreakOutcomeStat = {
   kind: BreakOutcomeKind;
@@ -36,16 +45,25 @@ function dayTotal(summary: BreakSummary): number {
     summary.scheduledShown +
     summary.naturalIdle +
     summary.manualTakeBreak +
-    summary.fullscreenSuppress
+    summary.fullscreenSuppress +
+    summary.scheduledSkipped +
+    summary.scheduledPostponed +
+    summary.endedEarly
   );
 }
 
+/**
+ * One count per due or manual break. Postponing and ending early describe a
+ * break that is also recorded by its own outcome, so adding them would count
+ * that break twice.
+ */
 function weekTotal(summary: BreakSummary): number {
   return (
     summary.weekScheduledShown +
     summary.weekNaturalIdle +
     summary.weekManualTakeBreak +
-    summary.weekFullscreenSuppress
+    summary.weekFullscreenSuppress +
+    summary.weekScheduledSkipped
   );
 }
 
@@ -54,9 +72,26 @@ export function isBreakDayEmpty(summary: BreakSummary): boolean {
   return dayTotal(summary) === 0;
 }
 
+const USER_CHOICE_KINDS: ReadonlySet<BreakOutcomeKind> = new Set([
+  "scheduledSkipped",
+  "scheduledPostponed",
+  "endedEarly"
+]);
+
+/**
+ * Stats for the dashboard grid. The four break outcomes always hold their
+ * place; choices about a break appear only once made, so the grid never opens
+ * with a row of zeros that reads like a scorecard.
+ */
+export function dashboardBreakStats(summary: BreakSummary): BreakOutcomeStat[] {
+  return breakOutcomeStats(summary).filter(
+    (stat) => stat.count > 0 || !USER_CHOICE_KINDS.has(stat.kind)
+  );
+}
+
 /**
  * Ordered day stats for the counts grid.
- * Zeros stay in the list so layout is stable; the UI mutes them.
+ * Every kind is present, zeros included; surfaces decide which to show.
  */
 export function breakOutcomeStats(summary: BreakSummary): BreakOutcomeStat[] {
   return [
@@ -83,6 +118,24 @@ export function breakOutcomeStats(summary: BreakSummary): BreakOutcomeStat[] {
       label: "Held for fullscreen",
       count: summary.fullscreenSuppress,
       hint: "A break waited while an app was fullscreen"
+    },
+    {
+      kind: "scheduledSkipped",
+      label: "Skipped",
+      count: summary.scheduledSkipped,
+      hint: "You skipped a break from its heads-up"
+    },
+    {
+      kind: "scheduledPostponed",
+      label: "Moved later",
+      count: summary.scheduledPostponed,
+      hint: "You moved a break five minutes later"
+    },
+    {
+      kind: "endedEarly",
+      label: "Ended early",
+      count: summary.endedEarly,
+      hint: "You closed a break before its time was up"
     }
   ];
 }

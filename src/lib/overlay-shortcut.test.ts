@@ -1,7 +1,11 @@
 // src/lib/overlay-shortcut.test.ts
 
 import { describe, expect, test } from "bun:test";
-import { isOverlayDismissShortcut } from "./overlay-shortcut";
+import {
+  createOverlayKeyGrace,
+  isOverlayDismissShortcut,
+  OVERLAY_KEY_GRACE_MS
+} from "./overlay-shortcut";
 
 const plainKey = {
   altKey: false,
@@ -12,6 +16,29 @@ const plainKey = {
   repeat: false,
   shiftKey: false
 };
+
+describe("overlay key grace", () => {
+  test("ignores typing carried into a break, then accepts a deliberate key", () => {
+    const grace = createOverlayKeyGrace();
+    grace.focused(10_000);
+    expect(grace.accepts(10_000)).toBe(false);
+    expect(grace.accepts(10_000 + OVERLAY_KEY_GRACE_MS - 1)).toBe(false);
+    expect(grace.accepts(10_000 + OVERLAY_KEY_GRACE_MS)).toBe(true);
+  });
+
+  test("refocusing never restarts the grace", () => {
+    const grace = createOverlayKeyGrace();
+    grace.focused(0);
+    grace.focused(5_000);
+    expect(grace.accepts(5_001)).toBe(true);
+  });
+
+  test("a key that arrives before any focus report starts the grace", () => {
+    const grace = createOverlayKeyGrace();
+    expect(grace.accepts(4_000)).toBe(false);
+    expect(grace.accepts(4_000 + OVERLAY_KEY_GRACE_MS)).toBe(true);
+  });
+});
 
 describe("overlay dismiss shortcut", () => {
   test("accepts plain Space and Escape", () => {

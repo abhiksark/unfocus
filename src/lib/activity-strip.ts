@@ -119,7 +119,10 @@ export function breakEventLabel(event: BreakHistoryEvent): string {
     scheduledShown: "Scheduled break shown",
     naturalIdle: "Idle when a break was due",
     manualTakeBreak: "Break started by you",
-    fullscreenSuppress: "Break held for fullscreen"
+    fullscreenSuppress: "Break held for fullscreen",
+    scheduledSkipped: "Break skipped",
+    scheduledPostponed: "Break moved five minutes later",
+    endedEarly: "Break ended early"
   };
   const time = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
   return `${time.format(event.atMs)} · ${labels[event.kind]}`;

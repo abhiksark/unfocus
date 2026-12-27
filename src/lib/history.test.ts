@@ -392,7 +392,10 @@ console.log(JSON.stringify({
       { kind: "scheduledShown", label: "Scheduled", count: 2 },
       { kind: "naturalIdle", label: "Idle at break time", count: 1 },
       { kind: "manualTakeBreak", label: "Started by you", count: 1 },
-      { kind: "fullscreenSuppress", label: "Held for fullscreen", count: 1 }
+      { kind: "fullscreenSuppress", label: "Held for fullscreen", count: 1 },
+      { kind: "scheduledSkipped", label: "Skipped", count: 0 },
+      { kind: "scheduledPostponed", label: "Moved later", count: 0 },
+      { kind: "endedEarly", label: "Ended early", count: 0 }
     ]);
     expect(page.day0.scheduledShown).toBe(1);
     expect(page.day0.fullscreenSuppress).toBe(1);

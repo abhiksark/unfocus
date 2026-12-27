@@ -22,7 +22,7 @@
     createHistoryCalendarLoader,
     createHistoryDayLoader
   } from "#lib/history-loader.ts";
-  import { breakOutcomeStats } from "#lib/break-summary.ts";
+  import { breakOutcomeStats, type BreakOutcomeKind } from "#lib/break-summary.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { tick, untrack } from "svelte";
 
@@ -78,26 +78,30 @@
   const previewHour = $derived(
     detail?.hourSlots.find((slot) => slot.slotIndex === previewHourIndex) ?? null
   );
-  const selectedBreakStats = $derived(
-    detail
-      ? breakOutcomeStats({
-          windowLabel: detail.label,
-          windowSeconds: Math.max(0, (detail.endMs - detail.startMs) / 1_000),
-          scheduledShown:
-            detail.breakCounts.find((count) => count.kind === "scheduledShown")?.count ?? 0,
-          naturalIdle:
-            detail.breakCounts.find((count) => count.kind === "naturalIdle")?.count ?? 0,
-          manualTakeBreak:
-            detail.breakCounts.find((count) => count.kind === "manualTakeBreak")?.count ?? 0,
-          fullscreenSuppress:
-            detail.breakCounts.find((count) => count.kind === "fullscreenSuppress")?.count ?? 0,
-          weekScheduledShown: 0,
-          weekNaturalIdle: 0,
-          weekManualTakeBreak: 0,
-          weekFullscreenSuppress: 0
-        })
-      : []
-  );
+  const selectedBreakStats = $derived.by(() => {
+    if (!detail) return [];
+    const { breakCounts } = detail;
+    const count = (kind: BreakOutcomeKind) =>
+      breakCounts.find((entry) => entry.kind === kind)?.count ?? 0;
+    return breakOutcomeStats({
+      windowLabel: detail.label,
+      windowSeconds: Math.max(0, (detail.endMs - detail.startMs) / 1_000),
+      scheduledShown: count("scheduledShown"),
+      naturalIdle: count("naturalIdle"),
+      manualTakeBreak: count("manualTakeBreak"),
+      fullscreenSuppress: count("fullscreenSuppress"),
+      scheduledSkipped: count("scheduledSkipped"),
+      scheduledPostponed: count("scheduledPostponed"),
+      endedEarly: count("endedEarly"),
+      weekScheduledShown: 0,
+      weekNaturalIdle: 0,
+      weekManualTakeBreak: 0,
+      weekFullscreenSuppress: 0,
+      weekScheduledSkipped: 0,
+      weekScheduledPostponed: 0,
+      weekEndedEarly: 0
+    });
+  });
   const selectedRecordedBreakStats = $derived(
     selectedBreakStats.filter((stat) => stat.count > 0)
   );

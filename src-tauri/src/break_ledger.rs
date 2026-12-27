@@ -22,7 +22,11 @@ use std::{
 };
 
 const LEDGER_FILE_NAME: &str = "break-events.json";
-const LEDGER_SCHEMA_VERSION: u32 = 1;
+/// Version 2 adds skipped, postponed, and ended-early outcomes. Version 1 files
+/// hold a subset of those kinds, so they load unchanged and are rewritten as
+/// version 2 with the next recorded outcome.
+const LEDGER_SCHEMA_VERSION: u32 = 2;
+const OLDEST_READABLE_LEDGER_VERSION: u32 = 1;
 /// Keep at least ninety days of outcomes, matching the activity history
 /// retention (`activity.rs`'s `HISTORY_RETENTION_SECONDS`) so week/day counts
 /// stay backed by data for as long as the day-by-hour history the frontend
@@ -62,6 +66,13 @@ pub(crate) enum BreakEventKind {
     FullscreenSuppress,
     /// User started the configured break immediately.
     ManualTakeBreak,
+    /// User skipped the upcoming break from its pre-break cue.
+    ScheduledSkipped,
+    /// User moved the upcoming break a few minutes later from its cue.
+    ScheduledPostponed,
+    /// User closed a shown break before its time elapsed. Recorded in addition
+    /// to the outcome that opened that break.
+    EndedEarly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,10 +100,16 @@ pub(crate) struct BreakLedgerSummary {
     pub(crate) natural_idle: u64,
     pub(crate) fullscreen_suppress: u64,
     pub(crate) manual_take_break: u64,
+    pub(crate) scheduled_skipped: u64,
+    pub(crate) scheduled_postponed: u64,
+    pub(crate) ended_early: u64,
     pub(crate) week_scheduled_shown: u64,
     pub(crate) week_natural_idle: u64,
     pub(crate) week_fullscreen_suppress: u64,
     pub(crate) week_manual_take_break: u64,
+    pub(crate) week_scheduled_skipped: u64,
+    pub(crate) week_scheduled_postponed: u64,
+    pub(crate) week_ended_early: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -504,10 +521,16 @@ fn summarize_events(events: &[BreakEvent], now_ms: u64) -> BreakLedgerSummary {
         natural_idle: day.natural_idle,
         fullscreen_suppress: day.fullscreen_suppress,
         manual_take_break: day.manual_take_break,
+        scheduled_skipped: day.scheduled_skipped,
+        scheduled_postponed: day.scheduled_postponed,
+        ended_early: day.ended_early,
         week_scheduled_shown: week.scheduled_shown,
         week_natural_idle: week.natural_idle,
         week_fullscreen_suppress: week.fullscreen_suppress,
         week_manual_take_break: week.manual_take_break,
+        week_scheduled_skipped: week.scheduled_skipped,
+        week_scheduled_postponed: week.scheduled_postponed,
+        week_ended_early: week.ended_early,
     }
 }
 
@@ -530,6 +553,9 @@ struct Counts {
     natural_idle: u64,
     fullscreen_suppress: u64,
     manual_take_break: u64,
+    scheduled_skipped: u64,
+    scheduled_postponed: u64,
+    ended_early: u64,
 }
 
 impl Counts {
@@ -547,12 +573,21 @@ impl Counts {
             BreakEventKind::ManualTakeBreak => {
                 self.manual_take_break = self.manual_take_break.saturating_add(1);
             }
+            BreakEventKind::ScheduledSkipped => {
+                self.scheduled_skipped = self.scheduled_skipped.saturating_add(1);
+            }
+            BreakEventKind::ScheduledPostponed => {
+                self.scheduled_postponed = self.scheduled_postponed.saturating_add(1);
+            }
+            BreakEventKind::EndedEarly => {
+                self.ended_early = self.ended_early.saturating_add(1);
+            }
         }
     }
 }
 
 fn events_from_persisted(ledger: PersistedBreakLedger, now_ms: u64) -> Result<Vec<BreakEvent>, ()> {
-    if ledger.version != LEDGER_SCHEMA_VERSION {
+    if !(OLDEST_READABLE_LEDGER_VERSION..=LEDGER_SCHEMA_VERSION).contains(&ledger.version) {
         return Err(());
     }
     let mut events = ledger.events;
@@ -812,6 +847,67 @@ mod tests {
         assert_eq!(summary.manual_take_break, 1);
         assert_eq!(summary.week_scheduled_shown, 2);
         assert_eq!(summary.week_natural_idle, 1);
+    }
+
+    #[test]
+    fn declined_breaks_are_counted_apart_from_shown_breaks() {
+        let t0 = 1_700_000_000_000_u64;
+        let event = |offset_ms, kind| BreakEvent {
+            at_ms: t0 - offset_ms,
+            kind,
+            work_minutes: 20,
+            break_seconds: 20,
+        };
+        let summary = summarize_events(
+            &[
+                event(4_000, BreakEventKind::ScheduledPostponed),
+                event(3_000, BreakEventKind::ScheduledShown),
+                event(2_000, BreakEventKind::EndedEarly),
+                event(1_000, BreakEventKind::ScheduledSkipped),
+                event(2 * day_ms(), BreakEventKind::ScheduledSkipped),
+            ],
+            t0,
+        );
+        assert_eq!(summary.scheduled_shown, 1);
+        assert_eq!(summary.scheduled_skipped, 1);
+        assert_eq!(summary.scheduled_postponed, 1);
+        assert_eq!(summary.ended_early, 1);
+        assert_eq!(summary.week_scheduled_skipped, 2);
+        assert_eq!(summary.week_scheduled_postponed, 1);
+        assert_eq!(summary.week_ended_early, 1);
+    }
+
+    #[test]
+    fn a_version_one_ledger_loads_and_is_rewritten_as_version_two() {
+        let dir = TestDirectory::new();
+        let path = dir.path.join(LEDGER_FILE_NAME);
+        let now_ms = epoch_ms(SystemTime::now());
+        let at_ms = now_ms - 60_000;
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"events":[{{"atMs":{at_ms},"kind":"scheduledShown","workMinutes":20,"breakSeconds":20}}]}}"#
+            ),
+        )
+        .expect("write version one ledger");
+
+        let handle = BreakLedgerHandle::load(&dir.path).expect("version one stays readable");
+        handle.record(BreakEventKind::ScheduledSkipped, 20, 20, now_ms);
+        drop(handle); // Joins the persistence worker.
+
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read ledger")).expect("valid JSON");
+        assert_eq!(written["version"], 2);
+        assert_eq!(written["events"][0]["kind"], "scheduledShown");
+        assert_eq!(written["events"][1]["kind"], "scheduledSkipped");
+    }
+
+    #[test]
+    fn unknown_ledger_versions_are_rejected() {
+        for version in [0, LEDGER_SCHEMA_VERSION + 1] {
+            let contents = format!(r#"{{"version":{version},"events":[]}}"#);
+            assert!(ledger_from_bytes(contents.as_bytes(), 1).is_err());
+        }
     }
 
     #[test]

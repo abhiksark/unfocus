@@ -1,6 +1,6 @@
 // src-tauri/src/pre_break_cue/interaction.rs
 
-//! Keep only the small skip target interactive. Hit tests use window-local logical
+//! Keep only the small postpone and skip targets interactive. Hit tests use window-local logical
 //! points on both macOS and X11. No event monitor or input permission is needed.
 use super::*;
 
@@ -10,11 +10,24 @@ pub(super) struct PointerState {
     layout: Option<CueLayout>,
 }
 
+/// Postpone sits at the outer edge of the left wing, mirroring skip on the right.
+fn hits_postpone(x: f64, y: f64, layout: CueLayout) -> bool {
+    let center = layout.shoulder_width + layout.wing_width / 2.0;
+    (center - 29.0..center - 2.0).contains(&x) && hits_target_row(y, layout)
+}
+
+fn hits_target_row(y: f64, layout: CueLayout) -> bool {
+    ((layout.height - 30.0) / 2.0..(layout.height + 30.0) / 2.0).contains(&y)
+}
+
+fn hits_action(x: f64, y: f64, width: f64, layout: CueLayout) -> bool {
+    hits_skip(x, y, width, layout) || hits_postpone(x, y, layout)
+}
+
 fn hits_skip(x: f64, y: f64, width: f64, layout: CueLayout) -> bool {
     let center = width - layout.shoulder_width - layout.wing_width / 2.0;
     // Matches the centered 31-point timing + 27-point button in the frontend.
-    (center + 2.0..center + 29.0).contains(&x)
-        && ((layout.height - 30.0) / 2.0..(layout.height + 30.0) / 2.0).contains(&y)
+    (center + 2.0..center + 29.0).contains(&x) && hits_target_row(y, layout)
 }
 
 pub(super) fn set_layout(window: &WebviewWindow, layout: CueLayout) {
@@ -61,18 +74,18 @@ fn set_click_through(window: &WebviewWindow, ignore: bool) -> Result<(), tauri::
 }
 
 #[cfg(target_os = "macos")]
-fn pointer_hits_skip(window: &WebviewWindow, layout: CueLayout) -> Result<bool, String> {
+fn pointer_hits_action(window: &WebviewWindow, layout: CueLayout) -> Result<bool, String> {
     let panel = window
         .app_handle()
         .get_webview_panel(window.label())
         .map_err(|error| format!("could not find cue panel: {error:?}"))?;
     let native = panel.as_panel();
     let point = native.mouseLocationOutsideOfEventStream();
-    Ok(native.isVisible() && hits_skip(point.x, point.y, native.frame().size.width, layout))
+    Ok(native.isVisible() && hits_action(point.x, point.y, native.frame().size.width, layout))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn pointer_hits_skip(window: &WebviewWindow, layout: CueLayout) -> Result<bool, tauri::Error> {
+fn pointer_hits_action(window: &WebviewWindow, layout: CueLayout) -> Result<bool, tauri::Error> {
     if !window.is_visible()? {
         return Ok(false);
     }
@@ -80,7 +93,7 @@ fn pointer_hits_skip(window: &WebviewWindow, layout: CueLayout) -> Result<bool, 
     let origin = window.inner_position()?;
     let scale = window.scale_factor()?;
     let width = f64::from(window.inner_size()?.width) / scale;
-    Ok(hits_skip(
+    Ok(hits_action(
         (point.x - f64::from(origin.x)) / scale,
         (point.y - f64::from(origin.y)) / scale,
         width,
@@ -119,7 +132,7 @@ pub(super) fn start(window: &WebviewWindow, cancelled: Arc<AtomicBool>) -> Resul
                         let interactive = alive
                             && state.enabled
                             && state.layout.is_some_and(|layout| {
-                                pointer_hits_skip(&window, layout).unwrap_or(false)
+                                pointer_hits_action(&window, layout).unwrap_or(false)
                             });
                         if set_click_through(&window, !interactive).is_err() {
                             let _ = window.hide();
@@ -154,7 +167,7 @@ pub(super) fn start(window: &WebviewWindow, cancelled: Arc<AtomicBool>) -> Resul
 mod tests {
     use super::*;
     #[test]
-    fn only_the_button_hits_in_notched_and_fallback_layouts() {
+    fn only_the_buttons_hit_in_notched_and_fallback_layouts() {
         let notch = CueLayout {
             is_notched: true,
             notch_width: 209.0,
@@ -170,8 +183,13 @@ mod tests {
             (330.0, 34.0, false),
             (177.5, 19.0, false),
             (40.0, 19.0, false),
+            (12.0, 4.0, true),
+            (38.9, 33.9, true),
+            (39.0, 20.0, false),
+            (11.9, 20.0, false),
+            (25.0, 34.0, false),
         ] {
-            assert_eq!(hits_skip(x, y, 355.0, notch), expected);
+            assert_eq!(hits_action(x, y, 355.0, notch), expected);
         }
         let pill = CueLayout {
             is_notched: false,
@@ -180,8 +198,10 @@ mod tests {
             shoulder_width: 0.0,
             height: 36.0,
         };
-        assert!(hits_skip(165.0, 18.0, 200.0, pill));
-        assert!(!hits_skip(195.0, 18.0, 200.0, pill));
-        assert!(!hits_skip(f64::NAN, 18.0, 200.0, pill));
+        assert!(hits_action(35.0, 18.0, 200.0, pill));
+        assert!(!hits_action(50.0, 18.0, 200.0, pill));
+        assert!(hits_action(165.0, 18.0, 200.0, pill));
+        assert!(!hits_action(195.0, 18.0, 200.0, pill));
+        assert!(!hits_action(f64::NAN, 18.0, 200.0, pill));
     }
 }

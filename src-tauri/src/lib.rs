@@ -42,9 +42,9 @@ use overlay::{
     OverlayCloseEvent, OverlayController,
 };
 use pre_break_cue::{
-    close_pre_break_cue_test, prepare_pre_break_cue, set_pre_break_cue_interactive,
-    set_pre_break_cue_visibility, show_pre_break_cue_test, skip_pre_break_cue,
-    PreBreakCueController,
+    close_pre_break_cue_test, postpone_pre_break_cue, prepare_pre_break_cue,
+    set_pre_break_cue_interactive, set_pre_break_cue_visibility, show_pre_break_cue_test,
+    skip_pre_break_cue, PreBreakCueController,
 };
 use probes::ProbeCache;
 use reminder::{
@@ -305,6 +305,7 @@ pub fn run() {
             set_pre_break_cue_visibility,
             prepare_pre_break_cue,
             skip_pre_break_cue,
+            postpone_pre_break_cue,
             set_pre_break_cue_interactive,
             open_author_website
         ])

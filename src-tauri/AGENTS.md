@@ -25,7 +25,8 @@ orchestration, OS probes, timing, and diagnostics.
   range read merged into `get_activity_range`, and chunk-level retention
   pruning.
 - `src/break_ledger.rs` owns the local break-outcome ledger (shown, natural,
-  fullscreen suppress, manual), atomic persistence, `get_break_summary`, and
+  fullscreen suppress, manual, skipped, postponed, ended early), atomic
+  persistence, `get_break_summary`, and
   the main-window-only `get_break_range` command. Range reads return only
   privacy-safe chronological `{atMs, kind}` records. Ledger failures must not
   stop the reminder scheduler.
@@ -115,8 +116,10 @@ orchestration, OS probes, timing, and diagnostics.
 ## Break ledger history
 
 - `break-events.json` is the local break-outcome ledger. It keeps scheduled
-  shown, natural idle, fullscreen suppress, and manual take-break outcomes for
-  at least 90 days, matching the activity history target.
+  shown, natural idle, fullscreen suppress, manual take-break, cue skip, cue
+  postpone, and ended-early outcomes for at least 90 days, matching the activity
+  history target. Schema v2 reads v1 files unchanged. Postponed and ended-early
+  records accompany that break's own outcome, so never add them to a break total.
 - `get_break_summary` stays focused on the last day and last week. It is not
   the history page API.
 - `get_break_range` is main-window-only through `authorize_main_caller`. It
@@ -194,9 +197,9 @@ orchestration, OS probes, timing, and diagnostics.
 ## Pre-break cue lifecycle
 
 - A scheduled cue is eligible only in its one-minute lead window and must not
-  alter probe decisions, overlay lifecycle, settings, or reflection data. Only
-  its explicit skip action advances the working deadline to the following
-  scheduled break. Reminder actions and the scheduled break cancel the cue.
+  alter probe decisions, overlay lifecycle, or settings. Only its explicit skip
+  and postpone actions change the working deadline, and each records one local
+  break outcome. Reminder actions and the scheduled break cancel the cue.
 - Initialize `window.__UNFOCUS_PRE_BREAK_CUE_PLATFORM__` natively when the cue
   window is built. The frontend may use only that trusted `macos`/`linux`
   context to choose its presentation; it must never derive platform behavior
@@ -212,7 +215,8 @@ orchestration, OS probes, timing, and diagnostics.
   unavailable or unusable information. This is implementation behavior, not
   physical multi-monitor, Spaces, or hotplug qualification.
 - The macOS cue is a Status-level nonactivating `NSPanel`: it cannot become key
-  or main, accepts clicks only on its compact skip target, and is configured to join all Spaces and act
+  or main, accepts clicks only on its compact postpone and skip targets, and is
+  configured to join all Spaces and act
   as a full-screen auxiliary. Keep the native background transparent without
   material or shadow. Disable AppKit order-in/order-out animations so the
   camera-aligned window stays fixed. Disable background WebKit throttling for
@@ -223,9 +227,12 @@ orchestration, OS probes, timing, and diagnostics.
   scale. Apply X11 click-through only after mapping because GTK has no native
   window before first reveal. The hit test bounds clicks to the fixed target after expansion and disables them on
   cancellation, quiet, confirmation, and handoff.
-- `skip_pre_break_cue` authorizes the actual current cue run. Scheduled skips
-  run on the reminder scheduler and reject stale revisions, elapsed deadlines,
-  and active overlays. Relative mode preserves the next start including the
+- `postpone_pre_break_cue` moves only the current cue's break five minutes later
+  under the same authorization, and may repeat on the moved break. In sync mode
+  that break leaves the grid; the next Working phase or skip rejoins it.
+- `skip_pre_break_cue` authorizes the actual current cue run. Scheduled skips and
+  postpones run on the reminder scheduler and reject stale revisions, elapsed
+  deadlines, and active overlays. Relative mode preserves the next start including the
   skipped break duration; sync mode advances one grid interval. Preview skip
   retires only its preview. Native cleanup bounds the confirmation lifetime.
 - Scheduled handoff retracts asynchronously after overlay presentation; never

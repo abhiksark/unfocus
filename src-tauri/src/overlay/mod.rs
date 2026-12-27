@@ -40,6 +40,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -383,6 +384,7 @@ pub(crate) struct OverlayController {
     sender: SyncSender<OverlayCommand>,
     close_origins: OverlayCloseOrigins,
     occupancy: Arc<OverlaySurfaceOccupancy>,
+    ended_early: Arc<AtomicBool>,
 }
 
 impl OverlayController {
@@ -392,16 +394,31 @@ impl OverlayController {
         let worker_close_origins = close_origins.clone();
         let occupancy = Arc::new(OverlaySurfaceOccupancy::default());
         let worker_occupancy = Arc::clone(&occupancy);
+        let ended_early = Arc::new(AtomicBool::new(false));
+        let worker_ended_early = Arc::clone(&ended_early);
         std::thread::Builder::new()
             .name("unfocus-overlays".into())
             .spawn(move || {
-                run_overlay_worker(app, receiver, worker_close_origins, worker_occupancy);
+                run_overlay_worker(
+                    app,
+                    receiver,
+                    worker_close_origins,
+                    worker_occupancy,
+                    worker_ended_early,
+                );
             })?;
         Ok(Self {
             sender,
             close_origins,
             occupancy,
+            ended_early,
         })
+    }
+
+    /// Consume the note that the user closed an overlay before it finished.
+    /// Take it once before opening a break to discard an earlier preview's.
+    pub(crate) fn take_ended_early(&self) -> bool {
+        self.ended_early.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn has_active_run(&self) -> bool {
@@ -535,6 +552,7 @@ fn handle_overlay_command(
     runs: &mut Vec<OverlayRunLifecycle>,
     pending_cleanups: &mut Vec<PendingCleanup>,
     pending_startup_cleanups: &mut Vec<PendingCleanup>,
+    ended_early: &AtomicBool,
     command: OverlayCommand,
 ) {
     match command {
@@ -544,7 +562,11 @@ fn handle_overlay_command(
         }
         OverlayCommand::Dismiss(run_id) => {
             if let Some(run) = runs.iter_mut().find(|run| run.run_id == run_id) {
-                if run.begin_dismiss(Instant::now()) {
+                let now = Instant::now();
+                if run.dismissal_is_early(now) {
+                    ended_early.store(true, Ordering::Release);
+                }
+                if run.begin_dismiss(now) {
                     emit_overlay_event(
                         app,
                         &run.prefix,
@@ -770,6 +792,7 @@ fn run_overlay_worker(
     receiver: Receiver<OverlayCommand>,
     close_origins: OverlayCloseOrigins,
     occupancy: Arc<OverlaySurfaceOccupancy>,
+    ended_early: Arc<AtomicBool>,
 ) {
     let mut runs = Vec::new();
     let mut pending_cleanups = Vec::new();
@@ -784,6 +807,7 @@ fn run_overlay_worker(
                     &mut runs,
                     &mut pending_cleanups,
                     &mut pending_startup_cleanups,
+                    &ended_early,
                     command,
                 );
                 for command in receiver.try_iter() {
@@ -792,6 +816,7 @@ fn run_overlay_worker(
                         &mut runs,
                         &mut pending_cleanups,
                         &mut pending_startup_cleanups,
+                        &ended_early,
                         command,
                     );
                 }
@@ -902,6 +927,20 @@ mod tests {
             completed: false,
             closing_emitted: false,
         }
+    }
+
+    #[test]
+    fn only_the_first_close_before_completion_ends_a_break_early() {
+        let start = Instant::now();
+        let mut run = registration_run(7, start);
+        assert!(run.dismissal_is_early(start + Duration::from_secs(1)));
+        run.begin_dismiss(start + Duration::from_secs(1));
+        assert!(!run.dismissal_is_early(start + Duration::from_secs(1)));
+
+        let mut finished = registration_run(8, start);
+        assert!(!finished.dismissal_is_early(start + Duration::from_secs(20)));
+        finished.advance(start + Duration::from_secs(20));
+        assert!(!finished.dismissal_is_early(start + Duration::from_secs(20)));
     }
 
     #[test]

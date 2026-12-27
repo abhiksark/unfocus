@@ -66,9 +66,10 @@ visible until the full break scene is ready, then retracts. On macOS Preview
 builds, the same optional cue expands black wings around the camera notch on the display you
 are using, with an empty mint countdown ring and soft-white timing. Displays
 without a notch use the same compact pill as X11. Both presentations share the
-countdown ring and skip confirmation. The small skip-forward button beside
-the timing skips this break and keeps the following break on schedule. It briefly
-confirms “Skipped,” then retracts. Only that target accepts clicks; the panel
+countdown ring and confirmation. The small skip-forward button beside the timing
+skips this break and keeps the following break on schedule; `+5` on the other
+side moves this break five minutes later. Either one briefly confirms, then
+retracts. Only those two targets accept clicks; the panel
 does not activate or take keyboard focus.
 
 The dashboard then reflects the rhythm of your day using presence and break
@@ -82,7 +83,8 @@ history to control the reminder timer.
 - Covers every monitor with a synchronized full-screen break
 - Gives scheduled breaks an optional pre-break cue:
   a compact pill on qualified Ubuntu X11, or notch wings on the active display
-  in macOS Preview, both with a countdown ring and skip control
+  in macOS Preview, both with a countdown ring, skip control, and
+  five-minute postpone
 - Uses a bundled, first-party landscape that stays still throughout the break
 - Selects one cool-biased palette from local device time and holds it across
   every display; amber light signals that the break is nearly complete
@@ -103,8 +105,8 @@ history to control the reminder timer.
 - **Your day** shows a rolling 24-hour view of active and away time
 - History shows the newest 90 local days in a compact activity calendar, with
   hourly activity and break outcomes for a selected day
-- Break outcomes distinguish shown breaks, natural rest, manual rest, and
-  breaks held for fullscreen
+- Break outcomes distinguish shown breaks, natural rest, manual rest, breaks held
+  for fullscreen, and breaks you skipped, moved later, or ended early
 - Presence comes only from keyboard and mouse idle signals; Unfocus never
   records which keys you press
 - Reflection is observe-only: it never pauses, skips, or advances the timer
