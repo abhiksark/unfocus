@@ -1,7 +1,7 @@
 {
   "name": "unfocus",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.8.0-beta.1",
   "description": "Local-first break and reflection app: look away when it is time, and see how your day went",
   "packageManager": "bun@1.4.5",
   "engines": {
