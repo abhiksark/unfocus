@@ -29,6 +29,7 @@
     type ReminderStatus
   } from "#lib/reminder-status.ts";
   import type { BreakSummary } from "#lib/break-summary.ts";
+  import type { FocusSwitchSummary } from "#lib/focus-switches.ts";
   import type { ReflectionResource } from "#lib/reflection-resource.ts";
   import type { RefreshState } from "#lib/refresh-state.ts";
   import {
@@ -46,6 +47,7 @@
     report: DiagnosticsReport | null;
     activityResource: ReflectionResource<TodayActivity>;
     breakResource: ReflectionResource<BreakSummary>;
+    focusSwitchResource: ReflectionResource<FocusSwitchSummary>;
     diagnosticsError: string | null;
     diagnosticsCurrentSuccessful: boolean;
     overlayError: string | null;
@@ -91,6 +93,7 @@
     report,
     activityResource,
     breakResource,
+    focusSwitchResource,
     diagnosticsError,
     diagnosticsCurrentSuccessful,
     overlayError,
@@ -194,6 +197,15 @@
       diagnosticsCurrentSuccessful
     )
   );
+  const focusStoragePresentation = $derived(
+    developerStoragePresentation(
+      report?.storage.focusSwitches ?? null,
+      report !== null,
+      diagnosticsError,
+      focusSwitchResource,
+      diagnosticsCurrentSuccessful
+    )
+  );
   const settingsSnapshotStorageHealth = $derived(
     settingsSnapshotRefresh.status === "fresh" ||
       settingsSnapshotRefresh.status === "stale"
@@ -241,6 +253,16 @@
       ? "Waiting for the first probe reading"
       : report?.fullscreenError ??
         (report ? (isMac ? "Quartz window list" : "EWMH window state") : "Connecting…")
+  );
+  const focusCaption = $derived(
+    report?.focusStatus === "pending"
+      ? "Waiting for the first probe reading"
+      : report?.focusError ??
+        (report
+          ? isMac
+            ? "Quartz opaque window ID"
+            : "OS opaque foreground ID"
+          : "Connecting…")
   );
 </script>
 
@@ -338,6 +360,13 @@
         <code data-type-role="mono">{breakStoragePresentation.error}</code>
       </article>
       <article>
+        <strong>Focus switches · {focusStoragePresentation.status}</strong>
+        <span data-type-role="mono">
+          {focusStoragePresentation.category} · {focusStoragePresentation.recovery}
+        </span>
+        <code data-type-role="mono">{focusStoragePresentation.error}</code>
+      </article>
+      <article>
         <strong>Reminder settings · {settingsStoragePresentation.status}</strong>
         <span data-type-role="mono">
           {settingsStoragePresentation.category} · {settingsStoragePresentation.recovery}
@@ -377,6 +406,17 @@
             : "—"}
       </strong>
       <small>{fullscreenCaption}</small>
+    </article>
+    <article>
+      <span>Focus probe</span>
+      <strong data-type-role="mono">
+        {report?.focusTargetDetected === true
+          ? "Window"
+          : report?.focusTargetDetected === false
+            ? "None"
+            : "—"}
+      </strong>
+      <small>{focusCaption}</small>
     </article>
     <article>
       <span>Presence lifecycle</span>

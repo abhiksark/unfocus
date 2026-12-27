@@ -43,9 +43,12 @@ as `export let` or `$:` reactive statements.
 ## Activity strip and break ledger
 
 - `today-activity.ts` formats the rolling-window summary from
-  `get_today_activity`. Keep copy observational (active / away / deep blocks);
-  no streaks, badges, or gamification. Empty, loading, probe-unavailable, and
-  error captions stay distinct and note that the timer is unaffected.
+  `get_today_activity`. Keep raw presence/away copy observational (active / away
+  / deep blocks) so stepping away or resting is never penalized; focus
+  gamification (live focus state, focus goals, streaks, and scores) belongs to
+  the dedicated focus layer and stays strictly local-only. Empty, loading,
+  probe-unavailable, and error captions stay distinct and note that the timer is
+  unaffected.
 - The strip's time axis derives client-side: `stripAxisTicks` converts the
   payload's `windowSeconds` and the render-time clock into round-hour ticks, so
   no timestamp crosses the Rust boundary. Labels use `Intl.DateTimeFormat` with
@@ -66,8 +69,8 @@ as `export let` or `$:` reactive statements.
   has fresh data. Fence late responses on view changes and unmount. Markers
   describe recorded outcomes, not completed rest or the earlier pre-break cue.
 - `break-summary.ts` formats calm counts from `get_break_summary`. Day captions
-  must not re-list the grid counts; mute zeros in the UI rather than inventing
-  scores, streaks, or competitive framing.
+  must not re-list the grid counts; mute zeros in the break grid and never
+  penalize taking or skipping breaks with competitive framing.
 - `history.ts` owns the main-window History shape: three 30-day native query
   partitions materialized as one Monday-aligned 90-day activity calendar, plus
   local day-start boundaries and a selected day's 24 wall-clock hour slots.

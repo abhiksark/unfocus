@@ -15,7 +15,7 @@ export type OverlayParameters = {
 export type CueParameters = {
   runId: number;
   deadlineMs: number;
-  mode: "scheduled" | "preview";
+  mode: "scheduled" | "preview" | "drift";
 };
 
 export type WindowRoute =
@@ -50,15 +50,21 @@ export function parseWindowLabel(label: string): WindowRoute {
   if (label === "tray-panel") return { kind: "tray-panel" };
   if (label === "cue" || label.startsWith("cue-")) {
     const parts = label.split("-");
-    const mode = parts[1] === "preview" ? "preview" : "scheduled";
-    const expectedParts = mode === "preview" ? 4 : 3;
+    const mode =
+      parts[1] === "preview"
+        ? "preview"
+        : parts[1] === "drift"
+          ? "drift"
+          : "scheduled";
+    const expectedParts = mode === "scheduled" ? 3 : 4;
     if (parts.length !== expectedParts || parts[0] !== "cue") {
       return { kind: "invalid-cue", reason: "cue labels require exactly two fields" };
     }
 
-    const runId = integerField(parts[mode === "preview" ? 2 : 1], "run ID", 1, Number.MAX_SAFE_INTEGER);
+    const offset = mode === "scheduled" ? 0 : 1;
+    const runId = integerField(parts[1 + offset], "run ID", 1, Number.MAX_SAFE_INTEGER);
     const deadlineMs = integerField(
-      parts[mode === "preview" ? 3 : 2],
+      parts[2 + offset],
       "deadline",
       1,
       Number.MAX_SAFE_INTEGER

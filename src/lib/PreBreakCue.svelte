@@ -1,6 +1,7 @@
 <!-- src/lib/PreBreakCue.svelte -->
 
 <script lang="ts">
+  import { readWindowDriftWhisper } from "#lib/focus-switches.ts";
   import {
     preBreakCueAnimationDelayMs,
     preBreakCuePresentationFromRemaining,
@@ -23,6 +24,9 @@
   };
 
   let { deadlineMs, mode, platform }: Props = $props();
+  const driftWhisper = untrack(() => (mode === "drift" ? readWindowDriftWhisper(window) : null));
+  const driftTargetLabel = driftWhisper?.targetLabel ?? "Focus";
+  const driftMinutes = driftWhisper?.minutesLeft ?? 1;
   const initialRemainingMs = untrack(() => Math.max(0, deadlineMs - Date.now()));
   const { initialStage, initialAnimationDelayMs } = untrack(() => ({
     initialStage: preBreakCuePresentationFromRemaining(initialRemainingMs, mode).stage,
@@ -52,7 +56,7 @@
   let nativeHandoff = $state(false);
   let skipAvailable = $derived(!!layout && !nativeHandoff && skipState === "idle" && preBreakCueSkipAvailable(remainingMs, mode));
   let layoutRevision = $state(0);
-  let retracting = $derived(skipState === "retracting" || (!skipped && (nativeHandoff || (mode === "preview" && presentation.stage === "handoff"))));
+  let retracting = $derived(skipState === "retracting" || (!skipped && (nativeHandoff || (mode !== "scheduled" && presentation.stage === "handoff"))));
   const visibility = untrack(() => createCueVisibilityController({
     prepare: () => invoke<PreBreakCueLayout>("prepare_pre_break_cue"),
     applyLayout: async (prepared) => {
@@ -83,7 +87,7 @@
   });
 
   $effect(() => {
-    if (layout) {
+    if (layout && mode !== "drift") {
       void invoke("set_pre_break_cue_interactive", { enabled: skipAvailable })
         .catch((error) => console.error("Could not update cue hit target", error));
     }
@@ -115,7 +119,15 @@
           {#key `${layoutRevision}-${presentation.stage === "heads-up" ? "heads-up" : "final"}`}
             <div class="notch-shape" class:heads-up={presentation.stage === "heads-up"}>
               <span class="notch-ring" aria-hidden="true">
-                {#if skipped}
+                {#if mode === "drift"}
+                  <span class="drift-status">
+                    <svg class="drift-arc" viewBox="0 0 24 24">
+                      <path d="M8.5 5 4 9.5 8.5 14"></path>
+                      <path d="M4.5 9.5h9a5.5 5.5 0 0 1 0 11H10"></path>
+                    </svg>
+                    <span class="drift-minutes" data-type-role="native-countdown">{driftMinutes}<span class="notch-unit">m</span></span>
+                  </span>
+                {:else if skipped}
                   <svg class="skip-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"></path></svg>
                 {:else}
                 <svg viewBox="0 0 24 24">
@@ -126,7 +138,9 @@
               </span>
               <span class="camera-gap" aria-hidden="true"></span>
               <span class="notch-timing">
-                {#if skipped}
+                {#if mode === "drift"}
+                  <span class="drift-target" title={driftTargetLabel}>{driftTargetLabel}</span>
+                {:else if skipped}
                   <span class="skip-confirmation" role="status">Skipped</span>
                 {:else}
                   <span class="notch-seconds" data-type-role="native-countdown">{presentation.stage === "heads-up" ? 1 : view.countdown ?? 1}<span class="notch-unit">{presentation.stage === "heads-up" ? "m" : "s"}</span></span>
@@ -280,6 +294,49 @@
   .notch-ring .skip-check { width: 17px; height: 17px; transform: none; stroke: var(--accent); }
   .skip-confirmation { color: var(--accent); font-size: 12px; font-weight: 400; }
   .skipped:not(.retracting) .notch-shape { animation: none; }
+
+  .drift-status {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    padding: 0 4px;
+  }
+
+  .notch-ring .drift-arc {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    transform: none;
+    stroke: var(--warn);
+    stroke-width: 1.5;
+    stroke-linejoin: round;
+  }
+
+  .drift-minutes {
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .drift-target {
+    display: block;
+    max-width: 100%;
+    padding: 0 3px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-align: center;
+  }
 
 
   @keyframes notch-expand {

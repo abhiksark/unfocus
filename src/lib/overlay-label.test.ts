@@ -35,6 +35,13 @@ describe("parseWindowLabel", () => {
     });
   });
 
+  test("parses drift cues without confusing drift for a run ID", () => {
+    expect(parseWindowLabel("cue-drift-4-1770000005000")).toEqual({
+      kind: "cue",
+      parameters: { runId: 4, deadlineMs: 1_770_000_005_000, mode: "drift" }
+    });
+  });
+
   test("passes label-derived mode and trusted native platform into the cue", async () => {
     const source = await Bun.file(new URL("../routes/+page.svelte", import.meta.url)).text();
 
@@ -74,6 +81,13 @@ describe("parseWindowLabel", () => {
     "cue-preview-0-1770000000000",
     "cue-preview-1-0",
     "cue-preview-1-1770000000000-extra",
+    "cue-drift",
+    "cue-drift-01-1770000000000",
+    "cue-drift-0-100",
+    "cue-drift-1-0",
+    "cue-drift-1-100-extra",
+    "cue-drift-9007199254740992-100",
+    "cue-drift-1-9007199254740992",
     "cue-other-1-1770000000000"
   ])("routes malformed cue label %s to an inert cue surface", (label) => {
     expect(parseWindowLabel(label).kind).toBe("invalid-cue");

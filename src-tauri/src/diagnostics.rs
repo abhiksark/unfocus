@@ -2,6 +2,7 @@ use crate::{
     activity::ActivityTrackerHandle,
     authorize_main_caller,
     break_ledger::BreakLedgerHandle,
+    focus_switches::FocusSwitchHandle,
     probes::{probe_backend, ProbeBackend, ProbeCache, ProbeReading},
     reminder::ReminderSettingsManager,
     storage_recovery::StorageDiagnostic,
@@ -37,6 +38,7 @@ enum ProbeDiagnosticStatus {
 struct StorageDiagnostics {
     activity_history: StorageDiagnostic,
     break_ledger: StorageDiagnostic,
+    focus_switches: StorageDiagnostic,
     reminder_settings: StorageDiagnostic,
 }
 
@@ -55,6 +57,9 @@ pub(crate) struct DiagnosticsReport {
     active_window_fullscreen: Option<bool>,
     fullscreen_error: Option<String>,
     fullscreen_status: ProbeDiagnosticStatus,
+    focus_target_detected: Option<bool>,
+    focus_error: Option<String>,
+    focus_status: ProbeDiagnosticStatus,
     probe_backend: ProbeBackend,
     storage: StorageDiagnostics,
     tray: TrayDiagnostics,
@@ -134,6 +139,7 @@ pub(crate) fn get_diagnostics(
     probe_cache: State<'_, ProbeCache>,
     activity_tracker: State<'_, ActivityTrackerHandle>,
     break_ledger: State<'_, BreakLedgerHandle>,
+    focus_switches: State<'_, FocusSwitchHandle>,
     reminder_settings: State<'_, ReminderSettingsManager>,
     tray_runtime: State<'_, TrayRuntime>,
 ) -> Result<DiagnosticsReport, String> {
@@ -170,6 +176,8 @@ pub(crate) fn get_diagnostics(
     let (idle_seconds, idle_error, idle_status) = diagnostic_probe(probes.idle_seconds);
     let (active_window_fullscreen, fullscreen_error, fullscreen_status) =
         diagnostic_probe(probes.active_window_fullscreen);
+    let (focus_target, focus_error, focus_status) = diagnostic_probe(probes.active_window_focus);
+    let focus_target_detected = focus_target.map(|target| target.is_some());
 
     Ok(DiagnosticsReport {
         operating_system: std::env::consts::OS,
@@ -184,10 +192,14 @@ pub(crate) fn get_diagnostics(
         active_window_fullscreen,
         fullscreen_error,
         fullscreen_status,
+        focus_target_detected,
+        focus_error,
+        focus_status,
         probe_backend: probe_backend(),
         storage: StorageDiagnostics {
             activity_history: activity_tracker.diagnostics(),
             break_ledger: break_ledger.diagnostics(),
+            focus_switches: focus_switches.diagnostics(),
             reminder_settings: reminder_settings.diagnostics(),
         },
         tray: tray_runtime.diagnostics(),

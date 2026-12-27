@@ -60,7 +60,11 @@
     getActivityRange: ({ boundaries }: { boundaries: number[] }) =>
       invoke<ActivityRangeBucket[]>("get_activity_range", { boundaries }),
     getBreakRange: ({ startMs, endMs }: { startMs: number; endMs: number }) =>
-      invoke<BreakHistoryEvent[]>("get_break_range", { startMs, endMs })
+      invoke<BreakHistoryEvent[]>("get_break_range", { startMs, endMs }),
+    getFocusSwitchRange: ({ boundaries }: { boundaries: number[] }) =>
+      invoke<number[]>("get_focus_switch_range", { boundaries }),
+    getFocusBlockRange: ({ boundaries }: { boundaries: number[] }) =>
+      invoke<number[]>("get_focus_block_range", { boundaries })
   };
 
   const selectedCalendarDay = $derived(
@@ -538,6 +542,14 @@
                     <span class="num">{detail.totals.longestLabel}</span>
                     <span class="t-micro">Longest stretch</span>
                   </div>
+                  <div class="stat" class:is-zero={detail.focusBlocks <= 0 && detail.focusSwitches <= 0}>
+                    <span class="num">
+                      {detail.focusBlocks <= 0 && detail.focusSwitches <= 0
+                        ? "0 blocks"
+                        : `${detail.focusBlocks} ${detail.focusBlocks === 1 ? "block" : "blocks"} · ${detail.focusSwitches} ${detail.focusSwitches === 1 ? "switch" : "switches"}`}
+                    </span>
+                    <span class="t-micro">Focus</span>
+                  </div>
                 </div>
               {/if}
             </section>
@@ -980,7 +992,7 @@
 
   .summary-groups {
     display: grid;
-    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--s5);
   }
 
@@ -1004,7 +1016,7 @@
 
   .stats {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--s3);
   }
 
@@ -1032,6 +1044,7 @@
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.02em;
+    line-height: 1.25;
   }
 
   .hour-readout {
@@ -1193,6 +1206,12 @@
 
     .summary-groups {
       gap: var(--s4);
+    }
+  }
+
+  @media (max-width: 600px) {
+    .summary-groups {
+      grid-template-columns: 1fr;
     }
   }
 
