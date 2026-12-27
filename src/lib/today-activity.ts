@@ -72,6 +72,28 @@ export function activityStatusCaption(
   return currentKindLabel(activity.currentKind, activity.probeStatus);
 }
 
+export type ActivityPeriodLineInput = {
+  windowLabel: string | null;
+  activityRange: string | null;
+  activityKind: string;
+  stale: boolean;
+};
+
+/**
+ * Single-line period and presence summary under Your day.
+ * Preserves Last known and distinct probe/refresh states across fresh, stale,
+ * loading, and unavailable views.
+ */
+export function formatActivityPeriodLine({
+  windowLabel,
+  activityRange,
+  activityKind,
+  stale
+}: ActivityPeriodLineInput): string {
+  const period = activityRange?.trim() || windowLabel?.trim() || "Last 24 hours";
+  return `${period}${stale ? " · Last known" : ""} · ${activityKind}`;
+}
+
 export type DeveloperActivityRefreshPresentation = {
   lifecycle: string;
   refreshError: string | null;
@@ -112,9 +134,9 @@ export function deepBlockCaption(count: number, minSeconds: number): string {
 
 /** Privacy and threshold footnote under the strip. */
 export function activityFootnote(afkThresholdSeconds: number): string {
-  return `Keyboard and mouse presence only; nothing is keylogged. Pauses under ${formatActivityDuration(
+  return `Presence only; nothing is keylogged · away after ${formatActivityDuration(
     afkThresholdSeconds
-  )}, including short breaks, remain in activity stretches.`;
+  )} idle.`;
 }
 
 /** Loading copy before the first native summary arrives. */

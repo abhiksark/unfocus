@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compile, type AST } from "svelte/compiler";
 import {
   consumerReminderPresentation,
   consumerWarning,
@@ -553,5 +554,103 @@ describe("formatSyncPreview", () => {
     expect(formatSyncPreview(preview, 330, timeFormat)).toBe(
       "Breaks every minute, UTC+05:30."
     );
+  });
+});
+
+function staticAttribute(element: AST.RegularElement, name: string): string | null {
+  const attribute = element.attributes.find(
+    (candidate): candidate is AST.Attribute =>
+      candidate.type === "Attribute" && candidate.name === name
+  );
+  if (!attribute || attribute.value === true || !Array.isArray(attribute.value)) return null;
+  if (attribute.value.length !== 1 || attribute.value[0].type !== "Text") return null;
+  return attribute.value[0].data;
+}
+
+describe("ConsumerDashboard decluttered layout", () => {
+  test("nests Start at login inside #timing-editor outside <form>, surfaces inline startup errors, and folds stretches into activity-stats", async () => {
+    const source = await Bun.file(new URL("./ConsumerDashboard.svelte", import.meta.url)).text();
+    const compiled = compile(source, {
+      filename: "src/lib/ConsumerDashboard.svelte",
+      generate: false,
+      modernAst: true
+    });
+    expect(compiled.warnings).toEqual([]);
+
+    // Verify Start at login checkbox is inside #timing-editor but NOT inside <form>,
+    // .startup-inline-error exists outside #timing-editor for !timingEditorExpanded && startup.error,
+    // and standalone .stretch-note prose is removed in favor of a 4th .activity-stats cell.
+    expect(source).not.toContain("stretch-note");
+    expect(source).toContain("startup-inline-error");
+    expect(source).toContain("formatActivityPeriodLine");
+    expect(source).toContain("Stretches ≥{formatActivityDuration(todayActivity.deepBlockMinSeconds)}");
+
+    const editorStart = source.indexOf('id="timing-editor"');
+    const formEnd = source.indexOf("</form>", editorStart);
+    const advancedStart = source.indexOf('<details class="advanced">', formEnd);
+    const startupTogglePos = source.indexOf('id="startup-setting-description"');
+    expect(editorStart).toBeGreaterThan(-1);
+    expect(startupTogglePos).toBeGreaterThan(formEnd);
+    expect(startupTogglePos).toBeLessThan(advancedStart);
+
+    let startupDescriptionAncestors: string[] | null = null;
+    let inlineStartupErrorAncestors: string[] | null = null;
+    let activityStatCellCount = 0;
+    let periodContextParagraphCount = 0;
+
+    function visit(value: unknown, ancestors: string[]) {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item, ancestors);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+
+      let nextAncestors = ancestors;
+      if ((value as { type?: string }).type === "RegularElement") {
+        const element = value as AST.RegularElement;
+        const id = staticAttribute(element, "id");
+        const classes = new Set((staticAttribute(element, "class") ?? "").split(/\s+/).filter(Boolean));
+        const tagKey = `${element.name}${id ? `#${id}` : ""}${classes.size ? `.${[...classes].join(".")}` : ""}`;
+
+        if (id === "startup-setting-description") {
+          startupDescriptionAncestors = ancestors;
+        }
+        if (classes.has("startup-inline-error")) {
+          inlineStartupErrorAncestors = ancestors;
+        }
+        if (classes.has("activity-stats")) {
+          activityStatCellCount = element.fragment.nodes.filter(
+            (node): node is AST.RegularElement =>
+              node.type === "RegularElement" &&
+              (staticAttribute(node, "class") ?? "").split(/\s+/).includes("stat")
+          ).length;
+        }
+        if (classes.has("period-context")) {
+          periodContextParagraphCount = element.fragment.nodes.filter(
+            (node): node is AST.RegularElement =>
+              node.type === "RegularElement" && node.name === "p"
+          ).length;
+        }
+
+        nextAncestors = [...ancestors, tagKey];
+      }
+
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        visit(child, nextAncestors);
+      }
+    }
+
+    visit(compiled.ast.fragment, []);
+
+    expect(startupDescriptionAncestors).not.toBeNull();
+    expect(startupDescriptionAncestors!.some((key) => key.startsWith("div#timing-editor"))).toBe(true);
+    expect(startupDescriptionAncestors!.some((key) => key.startsWith("form"))).toBe(false);
+
+    expect(inlineStartupErrorAncestors).not.toBeNull();
+    expect(inlineStartupErrorAncestors!.some((key) => key.startsWith("section.rhythm"))).toBe(true);
+    expect(inlineStartupErrorAncestors!.some((key) => key.startsWith("div#timing-editor"))).toBe(false);
+
+    expect(activityStatCellCount).toBe(4);
+    expect(periodContextParagraphCount).toBe(1);
   });
 });
