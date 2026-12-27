@@ -44,7 +44,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@tauri-apps/api": "^2"
+    "@tauri-apps/api": "^2.12.5"
   },
   "overrides": {
     "rolldown": "1.2.18"
