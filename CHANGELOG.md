@@ -15,14 +15,39 @@ released versions link to their GitHub release.
   schedule.
 - Your day and History now record breaks you skipped, moved later, or ended
   early, stored only on this device. The dashboard shows each one only after it
-  has happened. Unfocus 0.7.0 and earlier cannot read a break history written by
-  this version.
+  has happened. Unfocus 0.8.0-beta.1 and earlier cannot read a break history
+  written by this version.
 
 ### Fixed
 
 - Typing carried into a break no longer dismisses it. Space and Escape are
   ignored for the first 1.5 seconds after the break takes keyboard focus; the
   **End break** button works immediately.
+
+## [0.8.0-beta.1] - 2026-12-27
+
+### Added
+
+- Focus Horizon tracks progress toward a daily goal in focus blocks
+  (20 minutes by default). Drifting holds progress without resetting it
+  or changing the break timer.
+- Impulse Catcher lets you park a thought for later. Set a task to see it
+  again when you return from a break, or opt into brief drift reminders.
+- Your day shows app switches for the selected interval. History shows
+  daily focus blocks and switch counts. These records stay on your device.
+
+### Changed
+
+- The dashboard now groups activity stretches with the other daily totals
+  and puts Start at login inside the timing editor on macOS.
+- Activity details stay visible while you move keyboard focus from a bar
+  to its readout.
+
+### Fixed
+
+- Updated Tauri to use tao 0.37.3, which handles a failed X11 display
+  connection without dereferencing a null pointer
+  ([RUSTSEC-2026-0717](https://rustsec.org/advisories/RUSTSEC-2026-0717.html)).
 
 ## [0.7.0] - 2026-09-15
 
@@ -429,7 +454,8 @@ changes are included in and superseded by [0.4.0-alpha.1].
 - Made unavailable or failing platform probes report their state without
   stopping or changing the break timer.
 
-[Unreleased]: https://github.com/abhiksark/unfocus/compare/v0.7.0-beta.2...HEAD
+[Unreleased]: https://github.com/abhiksark/unfocus/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/abhiksark/unfocus/releases/tag/v0.7.0
 [0.7.0-beta.2]: https://github.com/abhiksark/unfocus/compare/v0.6.0-beta.2...v0.7.0-beta.2
 [0.7.0-beta.1]: https://github.com/abhiksark/unfocus/compare/v0.6.0-beta.2...v0.7.0-beta.1
 [0.6.0-beta.2]: https://github.com/abhiksark/unfocus/compare/v0.6.0-beta.1...v0.6.0-beta.2
