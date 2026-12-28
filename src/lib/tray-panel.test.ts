@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compile, type AST } from "svelte/compiler";
 import { createTrayPanelController, panelControls, panelCountdown, panelError, type TrayPanelSnapshot, type TrayPanelView } from "./tray-panel";
 import type { ReminderStatus } from "./reminder-status";
 const snapshot = (generation = 1): TrayPanelSnapshot => ({
@@ -102,5 +103,72 @@ describe("tray panel authoritative presentation", () => {
     const read = deferred<TrayPanelSnapshot>(); h.setRead(() => read.promise); const pending = h.controller.open(2);
     const before = h.view(); h.controller.destroy(); read.resolve(snapshot(2)); await pending;
     expect(h.view()).toBe(before); expect(h.paints()).toBe(1);
+  });
+});
+
+function staticAttribute(element: AST.RegularElement, name: string): string | null {
+  const attribute = element.attributes.find(
+    (candidate): candidate is AST.Attribute =>
+      candidate.type === "Attribute" && candidate.name === name
+  );
+  if (!attribute || attribute.value === true || !Array.isArray(attribute.value)) return null;
+  if (attribute.value.length !== 1 || attribute.value[0].type !== "Text") return null;
+  return attribute.value[0].data;
+}
+
+describe("TrayPanel geometric SVG icon", () => {
+  test("replaces raw diagonal arrow glyph with a 1.5px geometric SVG and compiles with zero warnings", async () => {
+    const source = await Bun.file(new URL("./TrayPanel.svelte", import.meta.url)).text();
+    const compiled = compile(source, {
+      filename: "src/lib/TrayPanel.svelte",
+      generate: false,
+      modernAst: true
+    });
+    expect(compiled.warnings).toEqual([]);
+    expect(source).not.toMatch(/[◆←↗]/);
+    expect(source).toContain("<svg");
+
+    let openArrowSvgPath = null as string | null;
+
+    function visit(value: unknown, ancestors: string[]) {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item, ancestors);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+
+      let nextAncestors = ancestors;
+      if ((value as { type?: string }).type === "RegularElement") {
+        const element = value as AST.RegularElement;
+        if (
+          element.name === "svg" &&
+          ancestors.includes("footer") &&
+          ancestors.includes("button")
+        ) {
+          expect(staticAttribute(element, "viewBox")).toBe("0 0 14 14");
+          expect(staticAttribute(element, "width")).toBe("12");
+          expect(staticAttribute(element, "height")).toBe("12");
+          expect(staticAttribute(element, "fill")).toBe("none");
+          expect(staticAttribute(element, "stroke")).toBe("currentColor");
+          expect(staticAttribute(element, "stroke-width")).toBe("1.5");
+          expect(staticAttribute(element, "stroke-linecap")).toBe("round");
+          expect(staticAttribute(element, "stroke-linejoin")).toBe("round");
+          expect(staticAttribute(element, "aria-hidden")).toBe("true");
+          const pathNode = element.fragment.nodes.find(
+            (node): node is AST.RegularElement =>
+              node.type === "RegularElement" && node.name === "path"
+          );
+          openArrowSvgPath = pathNode ? staticAttribute(pathNode, "d") : null;
+        }
+        nextAncestors = [...ancestors, element.name];
+      }
+
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        visit(child, nextAncestors);
+      }
+    }
+
+    visit(compiled.ast.fragment, []);
+    expect(openArrowSvgPath).toBe("M4 10L10 4M5.25 4H10V8.75");
   });
 });

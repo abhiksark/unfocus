@@ -230,4 +230,114 @@ describe("selected history day loading", () => {
     await expect(load(request, buckets(1)[0])).resolves.toBe("failed");
     expect(failures).toEqual([failure]);
   });
+
+  test("attaches hourly and daily focus switches when available", async () => {
+    const calendar = buildHistoryCalendarRequest(Date.parse("2026-08-16T10:30:00Z"), 0);
+    const request = buildHistoryDayDetailRequest(calendar, "2026-08-15");
+    const switches = Array.from({ length: request.hourBoundariesMs.length - 1 }, (_, i) =>
+      i === 2 ? 7 : i === 5 ? 3 : 0
+    );
+    const appliedDays: Array<{
+      focusSwitches: number;
+      focusBlocks: number;
+      hourSlots: Array<{ focusSwitches: number }>;
+    }> = [];
+    const load = createHistoryDayLoader(
+      {
+        getActivityRange: async () => buckets(request.hourBoundariesMs.length - 1),
+        getBreakRange: async () => [],
+        getFocusSwitchRange: async () => switches
+      },
+      (day) => {
+        appliedDays.push(day);
+      },
+      () => {
+        throw new Error("should not fail");
+      }
+    );
+
+    await expect(load(request, buckets(1)[0])).resolves.toBe("applied");
+    expect(appliedDays[0]?.focusSwitches).toBe(10);
+    expect(appliedDays[0]?.hourSlots[2]?.focusSwitches).toBe(7);
+    expect(appliedDays[0]?.hourSlots[5]?.focusSwitches).toBe(3);
+    expect(appliedDays[0]?.focusBlocks).toBe(0);
+  });
+
+  test("fetches getFocusBlockRange with dayBoundariesMs and defaults focusBlocks to 0 when omitted", async () => {
+    const calendar = buildHistoryCalendarRequest(Date.parse("2026-08-16T10:30:00Z"), 0);
+    const request = buildHistoryDayDetailRequest(calendar, "2026-08-15");
+    const switches = Array.from({ length: request.hourBoundariesMs.length - 1 }, (_, i) =>
+      i === 2 ? 7 : i === 5 ? 3 : 0
+    );
+    const blockCalls: number[][] = [];
+    const switchCalls: number[][] = [];
+    const appliedDays: HistoryDay[] = [];
+    const load = createHistoryDayLoader(
+      {
+        getActivityRange: async () => buckets(request.hourBoundariesMs.length - 1),
+        getBreakRange: async () => [],
+        getFocusSwitchRange: async ({ boundaries }) => {
+          switchCalls.push(boundaries);
+          return switches;
+        },
+        getFocusBlockRange: async ({ boundaries }) => {
+          blockCalls.push(boundaries);
+          return [3];
+        }
+      },
+      (day) => {
+        appliedDays.push(day);
+      },
+      () => {
+        throw new Error("should not fail");
+      }
+    );
+
+    await expect(load(request, buckets(1)[0])).resolves.toBe("applied");
+    expect(switchCalls).toEqual([request.hourBoundariesMs]);
+    expect(blockCalls).toEqual([request.dayBoundariesMs]);
+    expect(appliedDays[0]?.focusSwitches).toBe(10);
+    expect(appliedDays[0]?.focusBlocks).toBe(3);
+
+    const omittedApplied: HistoryDay[] = [];
+    const loadWithoutBlocks = createHistoryDayLoader(
+      {
+        getActivityRange: async () => buckets(request.hourBoundariesMs.length - 1),
+        getBreakRange: async () => [],
+        getFocusSwitchRange: async () => switches
+      },
+      (day) => {
+        omittedApplied.push(day);
+      },
+      () => {
+        throw new Error("should not fail");
+      }
+    );
+
+    await expect(loadWithoutBlocks(request, buckets(1)[0])).resolves.toBe("applied");
+    expect(omittedApplied[0]?.focusSwitches).toBe(10);
+    expect(omittedApplied[0]?.focusBlocks).toBe(0);
+
+    const rejectedApplied: HistoryDay[] = [];
+    const loadWhenBlocksFail = createHistoryDayLoader(
+      {
+        getActivityRange: async () => buckets(request.hourBoundariesMs.length - 1),
+        getBreakRange: async () => [],
+        getFocusSwitchRange: async () => switches,
+        getFocusBlockRange: async () => {
+          throw new Error("storage unavailable");
+        }
+      },
+      (day) => {
+        rejectedApplied.push(day);
+      },
+      () => {
+        throw new Error("should not fail");
+      }
+    );
+
+    await expect(loadWhenBlocksFail(request, buckets(1)[0])).resolves.toBe("applied");
+    expect(rejectedApplied[0]?.focusSwitches).toBe(10);
+    expect(rejectedApplied[0]?.focusBlocks).toBe(0);
+  });
 });

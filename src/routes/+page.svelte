@@ -1,29 +1,29 @@
 <!-- src/routes/+page.svelte -->
 
 <script lang="ts">
-  import TrayPanel from "$lib/TrayPanel.svelte";
-  import BreakOverlay from "$lib/BreakOverlay.svelte";
-  import ConsumerDashboard from "$lib/ConsumerDashboard.svelte";
-  import DeveloperDashboard from "$lib/DeveloperDashboard.svelte";
-  import HistoryView from "$lib/HistoryView.svelte";
-  import PreBreakCue from "$lib/PreBreakCue.svelte";
-  import StartAtLoginPrompt from "$lib/StartAtLoginPrompt.svelte";
+  import TrayPanel from "../lib/TrayPanel.svelte";
+  import BreakOverlay from "../lib/BreakOverlay.svelte";
+  import ConsumerDashboard from "../lib/ConsumerDashboard.svelte";
+  import DeveloperDashboard from "../lib/DeveloperDashboard.svelte";
+  import HistoryView from "../lib/HistoryView.svelte";
+  import PreBreakCue from "../lib/PreBreakCue.svelte";
+  import StartAtLoginPrompt from "../lib/StartAtLoginPrompt.svelte";
   import {
     createStartAtLoginController,
     initialStartAtLoginState,
     type StartAtLoginStatus
-  } from "$lib/start-at-login";
-  import { deviceGridOffsetMinutes } from "$lib/break-grid";
+  } from "#lib/start-at-login.ts";
+  import { deviceGridOffsetMinutes } from "#lib/break-grid.ts";
   import {
     consumerReminderPresentation,
     consumerWarning,
     preBreakCueAvailable as isPreBreakCueAvailable
-  } from "$lib/consumer-dashboard";
+  } from "#lib/consumer-dashboard.ts";
   import {
     readDashboardMode,
     writeDashboardMode,
     type DashboardMode
-  } from "$lib/dashboard-mode";
+  } from "#lib/dashboard-mode.ts";
   import {
     createDeveloperCuePreviewController,
     DEVELOPER_CUE_PREVIEW_ENDED_EVENT,
@@ -31,16 +31,16 @@
     initialDeveloperCuePreviewState,
     type DeveloperCuePreviewResponse,
     type DeveloperCuePreviewState
-  } from "$lib/developer-cue-preview";
+  } from "#lib/developer-cue-preview.ts";
   import {
     DEFAULT_DAY_START_HOUR,
     readDayStartHour,
     writeDayStartHour
-  } from "$lib/day-start";
-  import type { DiagnosticsReport } from "$lib/diagnostics";
-  import { historyActivationUsesKeyboard } from "$lib/history";
-  import { parseWindowLabel } from "$lib/overlay-label";
-  import { preBreakCuePlatformFromNativeContext } from "$lib/pre-break-cue";
+  } from "#lib/day-start.ts";
+  import type { DiagnosticsReport } from "#lib/diagnostics.ts";
+  import { historyActivationUsesKeyboard } from "#lib/history.ts";
+  import { parseWindowLabel } from "#lib/overlay-label.ts";
+  import { preBreakCuePlatformFromNativeContext } from "#lib/pre-break-cue.ts";
   import {
     loadAuthoritativeReminderSettings,
     reminderSettingsRecovery,
@@ -50,21 +50,25 @@
     type ReminderSettingsSnapshotFollowUp,
     type ReminderSettingsView,
     validateReminderSettings
-  } from "$lib/reminder-settings";
+  } from "#lib/reminder-settings.ts";
   import {
     createReminderOperationGate,
     pauseActionCommand,
     reminderCapabilityAvailable,
     type ReminderActionCommand,
     type ReminderStatus
-  } from "$lib/reminder-status";
-  import type { BreakSummary } from "$lib/break-summary";
+  } from "#lib/reminder-status.ts";
+  import type { BreakSummary } from "#lib/break-summary.ts";
+  import type {
+    FocusPreferencesInput,
+    FocusSwitchSummary
+  } from "#lib/focus-switches.ts";
   import {
     createRefreshGenerationGuard,
     createRequestSequence,
     settleLatestRequest,
     type LatestRequestResult
-  } from "$lib/refresh-generation";
+  } from "#lib/refresh-generation.ts";
   import {
     applyReflectionFailure,
     applyReflectionRecoveryRejection,
@@ -74,15 +78,15 @@
     recoveryErrorAfterReflectionPoll,
     type ReflectionRecoveryError,
     type ReflectionResource
-  } from "$lib/reflection-resource";
+  } from "#lib/reflection-resource.ts";
   import {
     refreshFailed,
     refreshLoading,
     refreshSucceeded,
     type RefreshState
-  } from "$lib/refresh-state";
-  import type { LocalSnapshot, StorageLoadHealth } from "$lib/storage-health";
-  import type { TodayActivity } from "$lib/today-activity";
+  } from "#lib/refresh-state.ts";
+  import type { LocalSnapshot, StorageLoadHealth } from "#lib/storage-health.ts";
+  import type { TodayActivity } from "#lib/today-activity.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount, tick } from "svelte";
@@ -178,6 +182,20 @@
   let breakRecoveryError = $state<ReflectionRecoveryError>(null);
   const breakRefreshGeneration = createRefreshGenerationGuard();
   const breakRequests = createRequestSequence();
+  let focusSwitchResource = $state<ReflectionResource<FocusSwitchSummary>>(
+    initialReflectionResource()
+  );
+  let focusSwitchRecoveryPending = $state<"retry" | "startNew" | null>(null);
+  let focusSwitchRecoveryError = $state<ReflectionRecoveryError>(null);
+  let focusMutationError = $state<string | null>(null);
+  let focusMutationInFlight = 0;
+  let focusMutationQueue: Promise<void> = Promise.resolve();
+  let focusPreferenceSavesInFlight = 0;
+  let latestPendingFocusPreferences: FocusPreferencesInput | null = null;
+  let focusContextAutoSyncKey: string | null = null;
+  let syncedFocusContextKey: string | null = null;
+  const focusSwitchRefreshGeneration = createRefreshGenerationGuard();
+  const focusSwitchRequests = createRequestSequence();
 
   function errorMessage(value: unknown): string {
     return value instanceof Error ? value.message : String(value);
@@ -303,11 +321,145 @@
     }
   }
 
+  function currentTzOffsetMinutes(): number {
+    const offset = -new Date().getTimezoneOffset();
+    return offset === 0 ? 0 : offset;
+  }
+
+  function applyMutatedFocusSummary(summary: FocusSwitchSummary): void {
+    focusSwitchResource = applyReflectionSnapshot(
+      {
+        loadHealth: { status: "available", recovery: "none" },
+        data: summary
+      },
+      "Local focus-switch storage is unavailable."
+    );
+    focusSwitchRecoveryError = recoveryErrorAfterReflectionPoll(
+      focusSwitchRecoveryError,
+      focusSwitchResource
+    );
+  }
+
+  async function runFocusMutation(
+    call: () => Promise<FocusSwitchSummary>,
+    fallbackError: string | null
+  ): Promise<boolean> {
+    focusMutationInFlight += 1;
+    if (fallbackError !== null) focusMutationError = null;
+    focusSwitchRefreshGeneration.invalidate();
+    const run = focusMutationQueue.then(async () => {
+      try {
+        const summary = await call();
+        focusSwitchRefreshGeneration.invalidate();
+        focusMutationError = null;
+        applyMutatedFocusSummary(summary);
+        return true;
+      } catch (reason) {
+        focusSwitchRefreshGeneration.invalidate();
+        if (fallbackError !== null) {
+          focusMutationError = `${fallbackError}: ${errorMessage(reason)}`;
+        }
+        return false;
+      }
+    });
+    focusMutationQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    try {
+      return await run;
+    } finally {
+      focusMutationInFlight = Math.max(0, focusMutationInFlight - 1);
+      focusSwitchRefreshGeneration.invalidate();
+    }
+  }
+
+  async function saveFocusPreferences(
+    preferences: FocusPreferencesInput,
+    fallbackError: string | null = "Could not save focus preferences"
+  ): Promise<boolean> {
+    focusPreferenceSavesInFlight += 1;
+    latestPendingFocusPreferences = preferences;
+    try {
+      const ok = await runFocusMutation(
+        () => invoke<FocusSwitchSummary>("save_focus_preferences", { preferences }),
+        fallbackError
+      );
+      if (ok) {
+        syncedFocusContextKey = `${preferences.tzOffsetMinutes}:${preferences.dayStartHour}`;
+        focusContextAutoSyncKey = syncedFocusContextKey;
+      }
+      return ok;
+    } finally {
+      focusPreferenceSavesInFlight = Math.max(0, focusPreferenceSavesInFlight - 1);
+      if (focusPreferenceSavesInFlight === 0) {
+        latestPendingFocusPreferences = null;
+      }
+    }
+  }
+
+  function maybeAutoSyncFocusContext(
+    summary: FocusSwitchSummary,
+    targetDayStartHour = dayStartHour,
+    silent = true
+  ): void {
+    const tzOffsetMinutes = currentTzOffsetMinutes();
+    const key = `${tzOffsetMinutes}:${targetDayStartHour}`;
+    if (syncedFocusContextKey === key || focusContextAutoSyncKey === key) return;
+    if (silent && focusMutationInFlight > 0) return;
+    const basePreferences = latestPendingFocusPreferences ?? summary;
+    focusContextAutoSyncKey = key;
+    void saveFocusPreferences(
+      {
+        dailyGoalBlocks: basePreferences.dailyGoalBlocks,
+        driftWhisperEnabled: basePreferences.driftWhisperEnabled,
+        anchorTask: basePreferences.anchorTask,
+        anchorApps: basePreferences.anchorApps,
+        tzOffsetMinutes,
+        dayStartHour: targetDayStartHour
+      },
+      silent ? null : "Could not update focus day boundary"
+    );
+  }
+
+  async function snoozeFocusWhisper(minutes: number): Promise<void> {
+    await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("snooze_focus_whisper", { minutes }),
+      minutes > 0 ? "Could not snooze drift whisper" : "Could not unsnooze drift whisper"
+    );
+  }
+
+  async function addParkedImpulse(text: string): Promise<boolean> {
+    return runFocusMutation(
+      () => invoke<FocusSwitchSummary>("add_parked_impulse", { text }),
+      "Could not park impulse"
+    );
+  }
+
+  async function removeParkedImpulse(id: number): Promise<void> {
+    await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("remove_parked_impulse", { id }),
+      "Could not dismiss parked impulse"
+    );
+  }
+
+  async function clearParkedImpulses(): Promise<void> {
+    await runFocusMutation(
+      () => invoke<FocusSwitchSummary>("clear_parked_impulses"),
+      "Could not clear parked impulses"
+    );
+  }
+
   function setDayStartHour(hour: number): void {
     dayStartHour = hour;
     historyMounted = false;
     historyScrollY = 0;
     writeDayStartHour(browserStorage(), hour);
+    focusContextAutoSyncKey = null;
+    const summary = focusSwitchResource.refresh.data;
+    if (summary && focusSwitchResource.storageHealth?.status === "available") {
+      maybeAutoSyncFocusContext(summary, hour, false);
+    }
   }
 
   async function refresh() {
@@ -316,14 +468,16 @@
       reminderActionPending ||
       activityRecoveryPending ||
       breakRecoveryPending ||
+      focusSwitchRecoveryPending ||
       settingsOperationPending
     ) return;
     refreshing = true;
     const reminderGeneration = reminderRefreshGeneration;
     const activityGeneration = activityRefreshGeneration.capture();
     const breakGeneration = breakRefreshGeneration.capture();
+    const focusSwitchGeneration = focusSwitchRefreshGeneration.capture();
     const settingsGeneration = settingsRefreshGeneration.capture();
-    const [diagnostics, reminder, activity, breaks, visible] = await Promise.all([
+    const [diagnostics, reminder, activity, breaks, focusSwitches, visible] = await Promise.all([
       requestDiagnostics(),
       settleLatestRequest(reminderRequests, () =>
         invoke<ReminderStatus>("get_reminder_status")
@@ -334,6 +488,9 @@
       settleLatestRequest(breakRequests, () =>
         invoke<LocalSnapshot<BreakSummary>>("get_break_summary")
       ),
+      settleLatestRequest(focusSwitchRequests, () =>
+        invoke<LocalSnapshot<FocusSwitchSummary>>("get_focus_switch_summary")
+      ),
       getCurrentWindow().isVisible().catch(() => false)
     ]);
     dashboardVisible = visible && document.visibilityState === "visible";
@@ -342,6 +499,7 @@
       diagnostics.latest &&
       activityRefreshGeneration.isCurrent(activityGeneration) &&
       breakRefreshGeneration.isCurrent(breakGeneration) &&
+      focusSwitchRefreshGeneration.isCurrent(focusSwitchGeneration) &&
       settingsRefreshGeneration.isCurrent(settingsGeneration);
     publishDiagnostics(diagnostics, diagnosticsCurrent);
 
@@ -400,7 +558,73 @@
         errorMessage(breaks.settled.reason)
       );
     }
+
+    const focusSwitchCurrent =
+      focusSwitches.latest &&
+      focusSwitchRefreshGeneration.isCurrent(focusSwitchGeneration) &&
+      focusSwitchRecoveryPending === null &&
+      focusMutationInFlight === 0;
+    if (focusSwitchCurrent && focusSwitches.settled.status === "fulfilled") {
+      focusSwitchResource = applyReflectionSnapshot(
+        focusSwitches.settled.value,
+        "Local focus-switch storage is unavailable."
+      );
+      focusSwitchRecoveryError = recoveryErrorAfterReflectionPoll(
+        focusSwitchRecoveryError,
+        focusSwitchResource
+      );
+      if (
+        focusSwitches.settled.value.loadHealth.status === "available" &&
+        focusSwitches.settled.value.data !== null
+      ) {
+        maybeAutoSyncFocusContext(focusSwitches.settled.value.data);
+      }
+    } else if (focusSwitchCurrent && focusSwitches.settled.status === "rejected") {
+      focusSwitchResource = applyReflectionFailure(
+        focusSwitchResource,
+        errorMessage(focusSwitches.settled.reason)
+      );
+    }
     refreshing = false;
+  }
+
+  async function recoverFocusSwitches(action: "retry" | "startNew") {
+    if (focusSwitchRecoveryPending) return;
+    focusSwitchRecoveryPending = action;
+    focusSwitchRecoveryError = null;
+    focusSwitchRefreshGeneration.invalidate();
+    try {
+      const command = await settleLatestRequest(focusSwitchRequests, () =>
+        invoke<StorageLoadHealth>(
+          action === "retry" ? "retry_focus_switch_history" : "start_new_focus_switch_history"
+        )
+      );
+      if (!command.latest || command.settled.status === "rejected") {
+        focusSwitchRecoveryError = "operation";
+        return;
+      }
+      const followUp = await settleLatestRequest(focusSwitchRequests, () =>
+        invoke<LocalSnapshot<FocusSwitchSummary>>("get_focus_switch_summary")
+      );
+      if (followUp.latest && followUp.settled.status === "fulfilled") {
+        focusMutationError = null;
+        focusContextAutoSyncKey = null;
+        focusSwitchResource = applyReflectionSnapshot(
+          followUp.settled.value,
+          "Local focus-switch storage is unavailable."
+        );
+        if (
+          followUp.settled.value.loadHealth.status === "available" &&
+          followUp.settled.value.data !== null
+        ) {
+          maybeAutoSyncFocusContext(followUp.settled.value.data);
+        }
+      } else {
+        focusSwitchRecoveryError = "followUp";
+      }
+    } finally {
+      focusSwitchRecoveryPending = null;
+    }
   }
 
   async function recoverActivity(action: "retry" | "startNew") {
@@ -1060,6 +1284,7 @@
     {report}
     {activityResource}
     {breakResource}
+    {focusSwitchResource}
     {diagnosticsError}
     {diagnosticsCurrentSuccessful}
     {overlayError}
@@ -1121,6 +1346,11 @@
       breakStorageHealth={breakResource.storageHealth}
       {breakRecoveryPending}
       {breakRecoveryError}
+      focusSwitchRefresh={focusSwitchResource.refresh}
+      focusSwitchStorageHealth={focusSwitchResource.storageHealth}
+      {focusSwitchRecoveryPending}
+      {focusSwitchRecoveryError}
+      {focusMutationError}
       {dayStartHour}
       onDayStartChange={setDayStartHour}
       {savedSettings}
@@ -1165,6 +1395,13 @@
       onStartNewActivity={() => void recoverActivity("startNew")}
       onRetryBreakHistory={() => void recoverBreakHistory("retry")}
       onStartNewBreakHistory={() => void recoverBreakHistory("startNew")}
+      onRetryFocusSwitchHistory={() => void recoverFocusSwitches("retry")}
+      onStartNewFocusSwitchHistory={() => void recoverFocusSwitches("startNew")}
+      onSaveFocusPreferences={async (preferences) => { await saveFocusPreferences(preferences); }}
+      onSnoozeFocusWhisper={snoozeFocusWhisper}
+      onAddParkedImpulse={addParkedImpulse}
+      onRemoveParkedImpulse={removeParkedImpulse}
+      onClearParkedImpulses={clearParkedImpulses}
     />
   </div>
   {#if historyMounted}

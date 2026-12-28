@@ -17,12 +17,12 @@
     type HistoryCalendarDay,
     type HistoryDay,
     type HistoryHourSlot
-  } from "$lib/history";
+  } from "#lib/history.ts";
   import {
     createHistoryCalendarLoader,
     createHistoryDayLoader
-  } from "$lib/history-loader";
-  import { breakOutcomeStats } from "$lib/break-summary";
+  } from "#lib/history-loader.ts";
+  import { breakOutcomeStats } from "#lib/break-summary.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { tick, untrack } from "svelte";
 
@@ -60,7 +60,11 @@
     getActivityRange: ({ boundaries }: { boundaries: number[] }) =>
       invoke<ActivityRangeBucket[]>("get_activity_range", { boundaries }),
     getBreakRange: ({ startMs, endMs }: { startMs: number; endMs: number }) =>
-      invoke<BreakHistoryEvent[]>("get_break_range", { startMs, endMs })
+      invoke<BreakHistoryEvent[]>("get_break_range", { startMs, endMs }),
+    getFocusSwitchRange: ({ boundaries }: { boundaries: number[] }) =>
+      invoke<number[]>("get_focus_switch_range", { boundaries }),
+    getFocusBlockRange: ({ boundaries }: { boundaries: number[] }) =>
+      invoke<number[]>("get_focus_block_range", { boundaries })
   };
 
   const selectedCalendarDay = $derived(
@@ -110,7 +114,7 @@
       ? "Reading local activity…"
       : calendarError
         ? "History is unavailable right now."
-        : `${rangeLabel} · Stored only on this device`
+        : rangeLabel
   );
 
   const loadCalendar = createHistoryCalendarLoader(
@@ -380,7 +384,20 @@
       type="button"
       onclick={(event) => returnToDashboard(historyActivationUsesKeyboard(event.detail))}
     >
-      <span aria-hidden="true">←</span> Dashboard
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M13 8H3M7 4L3 8L7 12" />
+      </svg>
+      <span>Dashboard</span>
     </button>
     <div>
       <p class="t-label">History</p>
@@ -525,6 +542,14 @@
                     <span class="num">{detail.totals.longestLabel}</span>
                     <span class="t-micro">Longest stretch</span>
                   </div>
+                  <div class="stat" class:is-zero={detail.focusBlocks <= 0 && detail.focusSwitches <= 0}>
+                    <span class="num">
+                      {detail.focusBlocks <= 0 && detail.focusSwitches <= 0
+                        ? "0 blocks"
+                        : `${detail.focusBlocks} ${detail.focusBlocks === 1 ? "block" : "blocks"} · ${detail.focusSwitches} ${detail.focusSwitches === 1 ? "switch" : "switches"}`}
+                    </span>
+                    <span class="t-micro">Focus</span>
+                  </div>
                 </div>
               {/if}
             </section>
@@ -534,10 +559,9 @@
               {#if selectedRecordedBreakStats.length > 0}
                 <div class="break-stats">
                   {#each selectedRecordedBreakStats as stat (stat.kind)}
-                    <div class="stat">
-                      <span class="num">{stat.count}</span>
+                    <div class="stat" title={stat.hint}>
+                      <span class="num" aria-label={`${stat.count} ${stat.label.toLowerCase()}. ${stat.hint}`}>{stat.count}</span>
                       <span class="t-micro">{stat.label}</span>
-                      <span class="stat-hint">{stat.hint}</span>
                     </div>
                   {/each}
                 </div>
@@ -552,18 +576,14 @@
             <li><span class="legend-swatch is-afk" aria-hidden="true"></span>Away</li>
             <li><span class="legend-swatch is-mixed" aria-hidden="true"></span>Mixed</li>
             <li><span class="legend-swatch is-blank" aria-hidden="true"></span>No data</li>
-            <li><span class="break-symbol" aria-hidden="true">◆</span>Break outcome</li>
+            <li><svg class="break-symbol" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M6 1.75L10.25 6L6 10.25L1.75 6Z" /></svg>Break outcome</li>
           </ul>
 
           <p id="history-hour-instructions" class="sr-only">
             Use Left and Right arrow keys to move between hours. Press Home or End to jump to the first or last hour.
           </p>
           <p class="hour-readout">
-            {#if previewHour}
-              {historyHourDetailLabel(previewHour)}
-            {:else}
-              Hover or focus an hour for exact activity.
-            {/if}
+            {#if previewHour}{historyHourDetailLabel(previewHour)}{/if}
           </p>
           <p class="sr-only">{daySlotSummary(detail)}</p>
           <div
@@ -731,13 +751,9 @@
 
   .btn-text {
     border: 0;
-    padding: 6px 2px;
     color: var(--ink-2);
     background: transparent;
     font-size: 0.85rem;
-    text-decoration: underline;
-    text-decoration-color: var(--line-2);
-    text-underline-offset: 4px;
   }
 
   .btn-text:hover {
@@ -750,8 +766,21 @@
   }
 
   .history-back {
+    display: inline-flex;
     min-height: 44px;
+    align-items: center;
+    gap: 6px;
     padding: 10px var(--s2);
+  }
+
+  .history-back svg {
+    flex-shrink: 0;
+  }
+
+  .history-back span {
+    text-decoration: underline;
+    text-decoration-color: var(--line-2);
+    text-underline-offset: 4px;
   }
 
   .btn-ghost {
@@ -930,6 +959,7 @@
   }
 
   .break-symbol {
+    flex-shrink: 0;
     color: var(--warn);
   }
 
@@ -962,7 +992,7 @@
 
   .summary-groups {
     display: grid;
-    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--s5);
   }
 
@@ -986,7 +1016,7 @@
 
   .stats {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--s3);
   }
 
@@ -1014,12 +1044,7 @@
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.02em;
-  }
-
-  .stat-hint {
-    color: var(--ink-3);
-    font-size: 0.75rem;
-    line-height: 1.35;
+    line-height: 1.25;
   }
 
   .hour-readout {
@@ -1181,6 +1206,12 @@
 
     .summary-groups {
       gap: var(--s4);
+    }
+  }
+
+  @media (max-width: 600px) {
+    .summary-groups {
+      grid-template-columns: 1fr;
     }
   }
 

@@ -163,4 +163,35 @@ describe("diagnostics presentation", () => {
   test("transport failure is unavailable even with a stale report", () => {
     expect(diagnosticsHealth(report, "IPC failed")).toBe("unavailable");
   });
+
+  test("focus probe or focus storage failures degrade diagnostics health", () => {
+    expect(
+      diagnosticsHealth(
+        {
+          ...report,
+          focusError: "focus probe unavailable",
+          focusStatus: "failed"
+        },
+        null
+      )
+    ).toBe("degraded");
+
+    expect(
+      diagnosticsHealth(
+        {
+          ...report,
+          storage: {
+            ...report.storage,
+            focusSwitches: {
+              status: "unavailable",
+              recovery: "retryOrStartNew",
+              category: "invalid",
+              error: "invalid focus-switches.json"
+            }
+          }
+        },
+        null
+      )
+    ).toBe("degraded");
+  });
 });

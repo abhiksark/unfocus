@@ -6,6 +6,7 @@ import {
   deepBlockCaption,
   developerActivityRefreshPresentation,
   formatActivityDuration,
+  formatActivityPeriodLine,
   isActivityWindowEmpty,
   isActivityWindowStarting,
   stripActiveHeight,
@@ -123,10 +124,63 @@ describe("today activity presentation", () => {
     expect(deepBlockCaption(3, 25 * 60)).toBe("≥25m continuous");
   });
 
+  test("formats a single-line period header across fresh, stale, probe-failed, and loading states", () => {
+    expect(
+      formatActivityPeriodLine({
+        windowLabel: "Last 24 hours",
+        activityRange: "Dec 15, 6:00 PM – Dec 16, 6:00 PM",
+        activityKind: "At the keyboard",
+        stale: false
+      })
+    ).toBe("Dec 15, 6:00 PM – Dec 16, 6:00 PM · At the keyboard");
+
+    expect(
+      formatActivityPeriodLine({
+        windowLabel: "Last 24 hours",
+        activityRange: "Dec 15, 6:00 PM – Dec 16, 6:00 PM",
+        activityKind: "Current activity unavailable",
+        stale: true
+      })
+    ).toBe("Dec 15, 6:00 PM – Dec 16, 6:00 PM · Last known · Current activity unavailable");
+
+    expect(
+      formatActivityPeriodLine({
+        windowLabel: "Last 24 hours",
+        activityRange: "Dec 15, 6:00 PM – Dec 16, 6:00 PM",
+        activityKind: "Presence probe unavailable",
+        stale: false
+      })
+    ).toBe("Dec 15, 6:00 PM – Dec 16, 6:00 PM · Presence probe unavailable");
+
+    expect(
+      formatActivityPeriodLine({
+        windowLabel: "Last 24 hours",
+        activityRange: "",
+        activityKind: "Current activity unavailable",
+        stale: true
+      })
+    ).toBe("Last 24 hours · Last known · Current activity unavailable");
+
+    expect(
+      formatActivityPeriodLine({
+        windowLabel: null,
+        activityRange: null,
+        activityKind: "Gathering samples…",
+        stale: false
+      })
+    ).toBe("Last 24 hours · Gathering samples…");
+  });
+
   test("keeps the privacy footnote observational", () => {
     expect(activityFootnote(5 * 60)).toContain("nothing is keylogged");
     expect(activityFootnote(5 * 60)).toContain("5m");
     expect(activityFootnote(5 * 60)).not.toMatch(/streak|score|badge/i);
+  });
+
+  test("keeps the privacy footnote concise on a single observational line", () => {
+    expect(activityFootnote(5 * 60)).toBe(
+      "Presence only; nothing is keylogged · away after 5m idle."
+    );
   });
 
   test("distinguishes calm stale and unavailable captions without technical errors", () => {

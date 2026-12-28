@@ -1,8 +1,18 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { tick, untrack } from "svelte";
-  import { activityIntervals, breakEventLabel, breakMarkerRefreshKey, createBreakMarkerLoader, visibleAxisLabels } from "./activity-strip";
+  import {
+    activityIntervals,
+    activityStripBoundaries,
+    breakEventLabel,
+    breakMarkerRefreshKey,
+    createBreakMarkerLoader,
+    createFocusSwitchRangeLoader,
+    focusSwitchRefreshKey,
+    visibleAxisLabels
+  } from "./activity-strip";
   import type { BreakSummary } from "./break-summary";
+  import type { FocusSwitchSummary } from "./focus-switches";
   import type { BreakHistoryEvent } from "./history";
   import type { RefreshState } from "./refresh-state";
   import { stripAxisTicks, type TodayActivity } from "./today-activity";
@@ -14,16 +24,26 @@
     stale: boolean;
     visible: boolean;
     breakRefresh: RefreshState<BreakSummary>;
+    focusSwitchRefresh?: RefreshState<FocusSwitchSummary>;
   };
-  let { activity, endMs, dayStartHour, stale, visible, breakRefresh }: Props = $props();
+  let {
+    activity,
+    endMs,
+    dayStartHour,
+    stale,
+    visible,
+    breakRefresh,
+    focusSwitchRefresh
+  }: Props = $props();
   let events = $state<BreakHistoryEvent[]>([]);
+  let focusSwitchBuckets = $state<number[] | null>(null);
   let markersFailed = $state(false);
   let markersLoading = $state(true);
   let focusedIndex = $state(47);
   let selectedIndex = $state<number | null>(null);
   let stripElement: HTMLDivElement;
   let readoutElement: HTMLDivElement;
-  const intervals = $derived(activityIntervals(activity, endMs, events));
+  const intervals = $derived(activityIntervals(activity, endMs, events, focusSwitchBuckets));
   const selected = $derived(selectedIndex === null ? null : intervals[selectedIndex]);
   const ticks = $derived(stripAxisTicks(activity.windowSeconds, endMs, dayStartHour));
   $effect(() => {
@@ -53,6 +73,30 @@
       void markerLoader.load(Math.max(0, endMs - activity.windowSeconds * 1_000), endMs);
     });
     return () => markerLoader.cancel();
+  });
+  const switchKey = $derived(
+    visible && !stale && focusSwitchRefresh?.status === "fresh"
+      ? focusSwitchRefreshKey(focusSwitchRefresh.data, endMs)
+      : ""
+  );
+  const switchLoader = createFocusSwitchRangeLoader(
+    (request) => invoke<number[]>("get_focus_switch_range", request),
+    (counts) => { focusSwitchBuckets = counts; },
+    () => { focusSwitchBuckets = null; }
+  );
+  $effect(() => {
+    const key = switchKey;
+    if (!key) {
+      focusSwitchBuckets = null;
+      return;
+    }
+    untrack(() => {
+      const boundaries = activityStripBoundaries(activity.windowSeconds, endMs, activity.strip.length);
+      if (boundaries.length >= 2) {
+        void switchLoader.load(boundaries);
+      }
+    });
+    return () => switchLoader.cancel();
   });
 
   function measureAxis(node: HTMLDivElement, _layout: unknown) {
@@ -105,10 +149,30 @@
   }
 </script>
 
-<div class="activity-chart">
-<div class="chart-note">Each bar represents 30 minutes. Hover or focus a bar for details.</div>
+<div
+  class="activity-chart"
+  onfocusout={(event) => {
+    const next = event.relatedTarget as Node | null;
+    if (!next || (!stripElement?.contains(next) && !readoutElement?.contains(next))) {
+      selectedIndex = null;
+    }
+  }}
+>
 <div class="plot">
-<div class="strip" bind:this={stripElement} role="group" aria-label={stale ? "Last-known activity, half-hour intervals" : "Activity, half-hour intervals"}>
+<div
+  class="strip"
+  bind:this={stripElement}
+  role="group"
+  aria-label={stale ? "Last-known activity, half-hour intervals" : "Activity, half-hour intervals"}
+  onmouseleave={() => {
+    if (
+      !stripElement?.contains(document.activeElement) &&
+      !readoutElement?.contains(document.activeElement)
+    ) {
+      selectedIndex = null;
+    }
+  }}
+>
   {#each intervals as interval, index (index)}
     <button
       type="button"
@@ -119,14 +183,20 @@
       onkeydown={(event) => void navigate(event, index)}
       onfocus={() => { focusedIndex = index; selectedIndex = index; }}
       onmouseenter={() => (selectedIndex = index)}
-      onclick={() => { focusedIndex = index; selectedIndex = index; }}
+      onclick={(event) => { focusedIndex = index; selectedIndex = index; event.currentTarget.focus(); }}
     >
       <span class="bar" aria-hidden="true">
         <span class="active" style={`height:${interval.active * 100}%`}></span>
         <span class="away" style={`height:${interval.away * 100}%`}></span>
         <span class="unknown" style={`height:${interval.unknown * 100}%`}></span>
       </span>
-      <span class="marker" aria-hidden="true">{interval.events.length > 0 ? "◆" : ""}</span>
+      <span class="marker" aria-hidden="true">
+        {#if interval.events.length > 0}
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 1.75L10.25 6L6 10.25L1.75 6Z" />
+          </svg>
+        {/if}
+      </span>
     </button>
   {/each}
 </div>
@@ -142,18 +212,16 @@
 <ul class="legend" aria-label="Activity legend">
   <li><i class="active"></i>Active</li>
   <li><i class="away"></i>Away</li>
-  <li><i class="unknown"></i>Unclassified</li>
-  <li><span>◆</span>Break outcome</li>
+  <li title="No confirmed active or away reading"><i class="unknown"></i>Unclassified</li>
+  <li><svg class="legend-diamond" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M6 1.75L10.25 6L6 10.25L1.75 6Z" /></svg>Break outcome</li>
 </ul>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (This scrollable region needs keyboard focus to expose every recorded event.) -->
-<div class="readout" bind:this={readoutElement} tabindex="0" role="region" aria-label="Activity interval details">
+<div class="readout" bind:this={readoutElement} tabindex={selected ? 0 : -1} role="region" aria-label="Activity interval details">
   {#if selected}
     <p><strong>{selected.label}</strong> · {selected.details}</p>
     {#if selected.events.length > 0}
       <ul>{#each selected.events as event}<li>{breakEventLabel(event)}</li>{/each}</ul>
     {/if}
-  {:else}
-    <p>Unclassified time has no confirmed active or away reading.</p>
   {/if}
   {#if stale || breakRefresh.status === "stale" || breakRefresh.status === "unavailable" || markersFailed}
     <p role="status">Break details are unavailable.</p>
@@ -166,7 +234,7 @@
 <style>
   .activity-chart { display: flex; flex-direction: column; gap: var(--s3); margin-top: var(--s3); }
   .plot { display: flex; flex-direction: column; gap: var(--s1); }
-  .chart-note, .legend, .readout { color: var(--ink-2); font-size: 0.8125rem; line-height: 1.6; }
+  .legend, .readout { color: var(--ink-2); font-size: 0.8125rem; line-height: 1.6; }
   .strip { display: grid; grid-template-columns: repeat(48, minmax(0, 1fr)); gap: 2px; }
   .bucket { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--ink-2); cursor: pointer; border-radius: 2px; }
   .bucket:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -176,7 +244,7 @@
   .active { background: var(--accent); }
   .away { background: var(--away); }
   .unknown { background: repeating-linear-gradient(135deg, transparent 0 3px, var(--line) 3px 4px); }
-  .marker { display: block; height: 22px; line-height: 22px; font-size: 0.75rem; }
+  .marker { display: grid; place-items: center; height: 22px; color: var(--warn); }
   .axis { position: relative; height: 1.7em; color: var(--ink-2); font: 0.75rem var(--mono); }
   .axis > span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
   .axis .endpoint { right: 0; transform: none; }
@@ -184,7 +252,8 @@
   .legend { display: flex; gap: var(--s4); flex-wrap: wrap; padding: 0; margin: 0; list-style: none; }
   .legend li { display: flex; align-items: center; gap: 6px; }
   .legend i { width: 10px; height: 10px; border-radius: 2px; }
-  .readout { height: 6.5em; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+  .legend-diamond { color: var(--warn); flex-shrink: 0; }
+  .readout { min-height: 1.6em; max-height: 5.5em; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
   .readout:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .readout p { margin: 0; }
   .readout strong { color: var(--ink); font-weight: 500; }

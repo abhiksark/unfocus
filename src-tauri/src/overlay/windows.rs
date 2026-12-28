@@ -367,6 +367,26 @@ struct BuiltOverlayWindows {
     ready_receivers: Vec<mpsc::Receiver<()>>,
 }
 
+fn return_anchor_script_from_option(
+    anchor: Option<crate::focus_switches::BreakReturnAnchor>,
+) -> Option<String> {
+    let anchor = anchor?;
+    match crate::pre_break_cue::js_global_assignment_script("__UNFOCUS_RETURN_ANCHOR__", &anchor) {
+        Ok(script) => Some(script),
+        Err(error) => {
+            eprintln!("could not serialize break return anchor script: {error}");
+            None
+        }
+    }
+}
+
+fn overlay_return_anchor_script(app: &AppHandle) -> Option<String> {
+    let anchor = app
+        .try_state::<crate::focus_switches::FocusSwitchHandle>()
+        .and_then(|handle| handle.return_anchor_payload());
+    return_anchor_script_from_option(anchor)
+}
+
 fn build_overlay_windows(
     app: &AppHandle,
     controller: &OverlayController,
@@ -375,6 +395,7 @@ fn build_overlay_windows(
     prefix: &str,
 ) -> Result<BuiltOverlayWindows, String> {
     let total = plan.labels.len();
+    let return_anchor_script = overlay_return_anchor_script(app);
     let build_result = (|| {
         let mut windows = Vec::with_capacity(total);
         let mut ready_receivers = Vec::with_capacity(total);
@@ -411,6 +432,11 @@ fn build_overlay_windows(
                     .always_on_top(true)
                     .visible(window_config.visible)
                     .skip_taskbar(true);
+            let window_builder = if let Some(script) = return_anchor_script.as_deref() {
+                window_builder.initialization_script(script)
+            } else {
+                window_builder
+            };
             #[cfg(target_os = "macos")]
             let window_builder =
                 window_builder.visible_on_all_workspaces(window_config.visible_on_all_workspaces);
@@ -540,6 +566,9 @@ fn start_overlay(
         return Err("another overlay run is already active".into());
     }
     let startup_reservation = controller.begin_startup();
+    if let Some(cue_controller) = app.try_state::<crate::pre_break_cue::PreBreakCueController>() {
+        cue_controller.cancel_for_overlay_start(app);
+    }
 
     // TAO's GTK monitor conversion reads X11 workarea properties directly.
     // Always perform that operation on the application thread, even when an
@@ -891,5 +920,21 @@ mod tests {
         assert!(!overlay_waits_for_decoded_scene(false, false, false));
         assert!(!overlay_waits_for_decoded_scene(true, false, true));
         assert!(!overlay_waits_for_decoded_scene(false, true, true));
+    }
+
+    #[test]
+    fn overlay_return_anchor_script_is_omitted_when_empty_and_escaped_when_present() {
+        assert_eq!(return_anchor_script_from_option(None), None);
+
+        let anchor = crate::focus_switches::BreakReturnAnchor {
+            label: Some("Review </script>\u{2028}auth".to_owned()),
+            parked_count: 3,
+        };
+        let script = return_anchor_script_from_option(Some(anchor)).unwrap();
+        assert!(script.starts_with("window.__UNFOCUS_RETURN_ANCHOR__ = "));
+        assert!(!script.contains('<'));
+        assert!(!script.contains('>'));
+        assert!(!script.contains('\u{2028}'));
+        assert!(script.contains(r#""parkedCount":3"#));
     }
 }
