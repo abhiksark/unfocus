@@ -26,7 +26,7 @@ describe("Debian metadata generation", () => {
     expect(renderDebianChangelog(changelog, "0.2.0-alpha.1")).toBe(
       "unfocus (0.2.0~alpha.1-1) unstable; urgency=medium\n\n" +
         "  * Release v0.2.0-alpha.1. See changelog.gz for curated release notes.\n\n" +
-        " -- Unfocus contributors <14940119+abhiksark@users.noreply.github.com>  Tue, 11 Aug 2026 00:00:00 +0000\n",
+        " -- Unfocus contributors <hello@abhik.ai>  Tue, 11 Aug 2026 00:00:00 +0000\n",
     );
   });
 
